@@ -24,6 +24,25 @@ function Assert-Admin {
     }
 }
 
+function Invoke-Sc {
+    param([Parameter(Mandatory = $true)][string]$ArgumentString)
+
+    $outTmp = [System.IO.Path]::GetTempFileName()
+    $errTmp = [System.IO.Path]::GetTempFileName()
+    try {
+        $p = Start-Process -FilePath 'sc.exe' -ArgumentList $ArgumentString -NoNewWindow -PassThru -RedirectStandardOutput $outTmp -RedirectStandardError $errTmp
+        $null = $p.Handle
+        $p.WaitForExit()
+        $code = $p.ExitCode
+        if ($code -ne 0) {
+            $detail = ((Get-Content -LiteralPath $outTmp -ErrorAction SilentlyContinue) + (Get-Content -LiteralPath $errTmp -ErrorAction SilentlyContinue)) -join "`n"
+            throw "sc.exe 执行失败 (exit=$code): $detail"
+        }
+    } finally {
+        Remove-Item -LiteralPath $outTmp, $errTmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Backup-OemIccProfiles {
     param([string]$BackupRoot)
     $oemIccDir = 'C:\Program Files\OEM\机械革命电竞控制台\UniwillService\MyControlCenter\ICCProfile'
@@ -81,11 +100,7 @@ if ($Action -eq 'Uninstall') {
             Stop-Service -Name $serviceName -Force
             $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
         }
-        $global:LASTEXITCODE = $null
-        & sc.exe delete $serviceName | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "删除服务 $serviceName 失败 (sc.exe exit=$LASTEXITCODE)"
-        }
+        Invoke-Sc -ArgumentString "delete $serviceName"
         Write-Host "[+] 已停止并删除 Windows 服务: $serviceName"
     }
 
@@ -204,22 +219,17 @@ Write-Host "[+] 已部署程序文件至 $InstallDir"
 
 # 5. Register/update Windows Service with auto-restart failure policy
 $ctldPath = Join-Path $InstallDir 'mechrevo-ctld.exe'
-$binPathArg = "`"$ctldPath`" --service"
+$escapedBinPath = '\"' + $ctldPath + '\" --service'
+$scVerb = if ($existingSvc) { 'config' } else { 'create' }
+$scRegArgs = "$scVerb $serviceName binPath= `"$escapedBinPath`" start= auto DisplayName= `"MECHREVO Control Center Daemon`""
+Invoke-Sc -ArgumentString $scRegArgs
 
-$global:LASTEXITCODE = $null
-if ($existingSvc) {
-    & sc.exe config $serviceName binPath= $binPathArg start= auto DisplayName= 'MECHREVO Control Center Daemon' | Out-Null
-} else {
-    & sc.exe create $serviceName binPath= $binPathArg start= auto DisplayName= 'MECHREVO Control Center Daemon' | Out-Null
+try {
+    Invoke-Sc -ArgumentString "description $serviceName `"MECHREVO native Rust hardware power, cooling and battery service`""
+    Invoke-Sc -ArgumentString "failure $serviceName reset= 86400 actions= restart/5000/restart/5000/restart/10000"
+} catch {
+    Write-Warning "设置服务描述或故障恢复策略失败: $($_.Exception.Message)"
 }
-if ($LASTEXITCODE -ne 0) {
-    throw "注册服务 $serviceName 失败 (sc.exe exit=$LASTEXITCODE)"
-}
-
-$global:LASTEXITCODE = $null
-& sc.exe description $serviceName 'MECHREVO native Rust hardware power, cooling and battery service' | Out-Null
-$global:LASTEXITCODE = $null
-& sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/5000/restart/10000 | Out-Null
 
 Start-Service -Name $serviceName
 $startedSvc = Get-Service -Name $serviceName
