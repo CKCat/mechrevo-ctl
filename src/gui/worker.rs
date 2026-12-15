@@ -8,11 +8,10 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
-use ksni::blocking::Handle as TrayHandle;
-use crate::daemon::{IpcRequest, IpcResponse, SystemInfoReport, DEFAULT_SOCKET_PATH};
+use crate::daemon::{IpcRequest, IpcResponse, SystemInfoReport};
 
 use super::autostart::set_autostart;
-use super::tray::MechrevoTray;
+use super::tray::TrayServiceHandle;
 
 #[derive(Clone, Debug)]
 pub enum IpcAction {
@@ -153,9 +152,11 @@ pub fn parse_status_text(text: &str) -> SystemInfoReport {
     }
 }
 
+#[cfg(unix)]
 pub fn send_ipc_payload(req: &IpcRequest) -> Result<IpcResponse, String> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+    use crate::daemon::DEFAULT_SOCKET_PATH;
 
     let mut stream = UnixStream::connect(DEFAULT_SOCKET_PATH)
         .map_err(|e| format!("无法连接后台守护进程 ({}): {}", DEFAULT_SOCKET_PATH, e))?;
@@ -176,6 +177,11 @@ pub fn send_ipc_payload(req: &IpcRequest) -> Result<IpcResponse, String> {
     stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
 
     serde_json::from_slice::<IpcResponse>(&buf).map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+pub fn send_ipc_payload(_req: &IpcRequest) -> Result<IpcResponse, String> {
+    Err("Windows 后台服务 Named Pipe 通道将在 Phase 1 启用".to_string())
 }
 
 pub fn fetch_system_info() -> Result<SystemInfoReport, String> {
@@ -211,7 +217,7 @@ pub struct WorkerChannels {
 /// Shares `tray_handle` so the tray can be updated in real time even while the UI is deep sleeping.
 pub fn spawn_worker(
     ctx: egui::Context,
-    tray_handle: Arc<Mutex<Option<TrayHandle<MechrevoTray>>>>,
+    tray_handle: Arc<Mutex<Option<TrayServiceHandle>>>,
 ) -> WorkerChannels {
     let (action_tx, action_rx) = channel::<IpcAction>();
     let (result_tx, result_rx) = channel::<IpcResult>();
@@ -244,7 +250,7 @@ pub fn spawn_worker(
                         let gpu_d3 = info.gpu_d3cold;
                         let ac = info.ac_online;
                         let bat_th = info.battery_threshold;
-                        let _ = handle.update(|t| {
+                        handle.update(move |t| {
                             t.active_profile = prof;
                             t.fan_boost = boost;
                             t.cpu_temp = cpu_t;

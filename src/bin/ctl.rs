@@ -49,6 +49,12 @@ enum Commands {
     ReloadProfile,
     /// Launch the MECHREVO Control Center GUI
     Gui,
+    /// Read-only hardware diagnostic probe (Windows Phase 0 verification)
+    Probe {
+        /// Also scan keyboard backlight candidate EC registers (0x0766..0x076E, 0x078C, 0x1800..0x180F)
+        #[arg(long)]
+        kbd_scan: bool,
+    },
 }
 
 #[cfg(unix)]
@@ -462,6 +468,10 @@ fn main() {
         Commands::FanBoost { state } => cmd_fan_boost(&ctx, &state),
         Commands::ReloadProfile => cmd_reload_profile(&ctx),
         Commands::Gui => cmd_gui(),
+        Commands::Probe { kbd_scan } => {
+            println!("{}", mechrevo::probe::run_probe(kbd_scan));
+            Ok(())
+        }
     };
 
     if let Err(e) = result {

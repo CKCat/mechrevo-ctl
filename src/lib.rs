@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod error;
 pub mod gui;
 pub mod hal;
+pub mod probe;
 
 pub use config::{get_default_profiles, get_profile_by_name, PowerProfile};
 pub use error::{MechrevoError, Result};

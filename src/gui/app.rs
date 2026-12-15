@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
-use ksni::blocking::{Handle as TrayHandle, TrayMethods};
 use crate::daemon::SystemInfoReport;
 
 use super::autostart::is_autostart_enabled;
@@ -19,7 +18,7 @@ use super::components::telemetry::render_telemetry_section;
 use super::fonts::setup_custom_fonts;
 use super::icons;
 use super::theme;
-use super::tray::{MechrevoTray, TrayCommand};
+use super::tray::{MechrevoTray, TrayCommand, TrayServiceHandle};
 use super::worker::{spawn_worker, IpcAction, IpcResult, WorkerChannels};
 
 pub struct MechrevoGuiApp {
@@ -33,7 +32,7 @@ pub struct MechrevoGuiApp {
     custom_battery_th: u32,
     custom_kbd_br: u32,
     is_loading: bool,
-    tray_handle: Arc<Mutex<Option<TrayHandle<MechrevoTray>>>>,
+    tray_handle: Arc<Mutex<Option<TrayServiceHandle>>>,
     tray_rx: Receiver<TrayCommand>,
     pub window_visible: bool,
     minimize_to_tray: bool,
@@ -65,7 +64,7 @@ impl MechrevoGuiApp {
             ctx: cc.egui_ctx.clone(),
         };
 
-        let tray_handle_opt = match tray.spawn() {
+        let tray_handle_opt = match TrayServiceHandle::spawn(tray) {
             Ok(handle) => Some(handle),
             Err(e) => {
                 tracing::warn!("启动系统托盘服务失败 (非致命警告): {}", e);
@@ -114,7 +113,7 @@ impl MechrevoGuiApp {
     fn shutdown_tray(&self) {
         if let Ok(mut guard) = self.tray_handle.lock() {
             if let Some(handle) = guard.take() {
-                let _ = handle.shutdown();
+                handle.shutdown();
             }
         }
     }

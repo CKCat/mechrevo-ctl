@@ -62,6 +62,51 @@ pub fn format_tray_tooltip(
     )
 }
 
+/// Cross-platform system tray handle abstraction.
+pub struct TrayServiceHandle {
+    #[cfg(target_os = "linux")]
+    inner: ksni::blocking::Handle<MechrevoTray>,
+}
+
+impl TrayServiceHandle {
+    #[cfg(target_os = "linux")]
+    pub fn spawn(tray: MechrevoTray) -> Result<Self, String> {
+        use ksni::blocking::TrayMethods;
+        tray.spawn()
+            .map(|inner| Self { inner })
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn spawn(_tray: MechrevoTray) -> Result<Self, String> {
+        Err("Windows 原生托盘服务将在 Phase 1 启用".to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn update<F>(&self, f: F)
+    where
+        F: FnOnce(&mut MechrevoTray) + Send + 'static,
+    {
+        let _ = self.inner.update(f);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn update<F>(&self, _f: F)
+    where
+        F: FnOnce(&mut MechrevoTray) + Send + 'static,
+    {
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn shutdown(self) {
+        let _ = self.inner.shutdown();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn shutdown(self) {}
+}
+
+#[cfg(target_os = "linux")]
 impl ksni::Tray for MechrevoTray {
     fn id(&self) -> String {
         "mechrevo-control-center".to_string()
