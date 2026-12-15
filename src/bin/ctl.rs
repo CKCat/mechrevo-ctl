@@ -1,14 +1,25 @@
 //! Command-line interface for mechrevo-ctl.
 
+use std::time::Duration;
+
 use clap::{Parser, Subcommand};
-use mechrevo::core::battery::BatteryDriver;
-use mechrevo::core::cpu::IntelRaplDriver;
-use mechrevo::core::gpu::NvidiaSmiDriver;
-use mechrevo::core::keyboard::KeyboardDriver;
-use mechrevo::core::platform::{AcpiPlatformDriver, FanDriver, ProfileManager};
-use mechrevo::daemon::{IpcRequest, IpcResponse, DEFAULT_SOCKET_PATH};
+#[cfg(windows)]
+use mechrevo::backend::HardwareBackend;
+use mechrevo::daemon::{IpcRequest, IpcResponse};
 use mechrevo::error::{MechrevoError, Result};
 use mechrevo::hal::SysfsContext;
+use mechrevo::ipc::{send_request, send_request_with_retry};
+
+#[cfg(not(windows))]
+use mechrevo::core::battery::BatteryDriver;
+#[cfg(not(windows))]
+use mechrevo::core::cpu::IntelRaplDriver;
+#[cfg(not(windows))]
+use mechrevo::core::gpu::NvidiaSmiDriver;
+#[cfg(not(windows))]
+use mechrevo::core::keyboard::KeyboardDriver;
+#[cfg(not(windows))]
+use mechrevo::core::platform::{AcpiPlatformDriver, FanDriver, ProfileManager};
 
 #[derive(Parser, Debug)]
 #[command(name = "mechrevo-ctl")]
@@ -57,62 +68,12 @@ enum Commands {
     },
 }
 
-#[cfg(unix)]
 fn send_ipc_command(req: &IpcRequest) -> Option<IpcResponse> {
-    send_ipc_command_with_retry(req, 1)
+    send_request(req, Duration::from_secs(2)).ok()
 }
 
-#[cfg(unix)]
 fn send_ipc_command_with_retry(req: &IpcRequest, max_retries: usize) -> Option<IpcResponse> {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
-    let socket_path = DEFAULT_SOCKET_PATH;
-    for attempt in 0..max_retries {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(150));
-        }
-
-        let mut stream = match UnixStream::connect(socket_path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-
-        if stream.set_read_timeout(Some(Duration::from_secs(1))).is_err()
-            || stream.set_write_timeout(Some(Duration::from_secs(1))).is_err()
-        {
-            continue;
-        }
-
-        let data = match serde_json::to_vec(req) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-
-        if stream.write_all(&data).is_err() {
-            continue;
-        }
-        let _ = stream.shutdown(std::net::Shutdown::Write);
-
-        let mut buf = Vec::new();
-        if stream.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-            if let Ok(resp) = serde_json::from_slice(&buf) {
-                return Some(resp);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(not(unix))]
-fn send_ipc_command(_req: &IpcRequest) -> Option<IpcResponse> {
-    None
-}
-
-#[cfg(not(unix))]
-fn send_ipc_command_with_retry(_req: &IpcRequest, _max_retries: usize) -> Option<IpcResponse> {
-    None
+    send_request_with_retry(req, Duration::from_secs(2), max_retries)
 }
 
 
@@ -127,7 +88,16 @@ fn cmd_status(ctx: &SysfsContext) -> Result<()> {
         }
     }
 
-    // 本地回退：直接扫描 sysfs 节点 (适用于守护进程未启动或独立使用场景)
+    // 本地回退：Windows 下直接通过只读后端读取，Linux 下直接扫描 sysfs 节点
+    #[cfg(windows)]
+    {
+        let _ = ctx;
+        let backend = mechrevo::backend::windows::WindowsBackend::open()?;
+        println!("{}", backend.get_system_status_summary("balanced"));
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
     println!("==================================================");
     println!("      MECHREVO Control Center - System Status");
     println!("==================================================");
@@ -232,6 +202,17 @@ fn cmd_status(ctx: &SysfsContext) -> Result<()> {
 
     println!("==================================================");
     Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn ensure_direct_ec_write_safe() -> Result<()> {
+    if mechrevo::backend::windows::power::is_gcu_bridge_running() {
+        return Err(MechrevoError::HardwareInterface(
+            "官方服务 GCUBridge 正在运行且 mechrevo-ctld 未启动；为防止 EC 并发写竞争已拒绝直接写入。请先停止 GCUBridge 或启动 mechrevo-ctld。".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_profile(ctx: &SysfsContext, mode: &str) -> Result<()> {
@@ -247,46 +228,78 @@ fn cmd_profile(ctx: &SysfsContext, mode: &str) -> Result<()> {
         }
     }
 
-    // Fallback to local root execution
-    let cpu = IntelRaplDriver::new(ctx.clone());
-    let gpu = NvidiaSmiDriver::default().with_ctx(ctx.clone());
-    let platform = AcpiPlatformDriver::new(ctx.clone());
-    let fan = FanDriver::new(ctx.clone());
-    let mgr = ProfileManager::new(cpu, gpu, platform, fan);
-
-    let res = mgr.apply_profile(mode)?;
-
-    // 若无守护进程在运行 (本地 root 执行模式)，持久化 Profile 锁定状态至磁盘
-    let state_file = ctx.resolve(mechrevo::daemon::DEFAULT_STATE_FILE_PATH);
-    if let Some(parent) = state_file.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    #[cfg(windows)]
+    {
+        let _ = ctx;
+        ensure_direct_ec_write_safe()?;
+        let backend = mechrevo::backend::windows::WindowsBackend::open()?;
+        let res = backend.apply_profile(mode)?;
+        let state_file = mechrevo::daemon::default_state_file_path();
+        if let Some(parent) = state_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let existing_state: mechrevo::daemon::DaemonState = if state_file.exists() {
+            std::fs::read_to_string(&state_file)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            mechrevo::daemon::DaemonState::default()
+        };
+        let updated_state = mechrevo::daemon::DaemonState {
+            charge_threshold: existing_state.charge_threshold,
+            manual_profile: Some(mode.to_string()),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&updated_state) {
+            let _ = std::fs::write(&state_file, json);
+        }
+        println!("[+] {}", res.message);
+        Ok(())
     }
-    let existing_state: mechrevo::daemon::DaemonState = if state_file.exists() {
-        std::fs::read_to_string(&state_file)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    } else {
-        mechrevo::daemon::DaemonState::default()
-    };
-    let updated_state = mechrevo::daemon::DaemonState {
-        charge_threshold: existing_state.charge_threshold,
-        manual_profile: Some(mode.to_string()),
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&updated_state) {
-        let _ = std::fs::write(&state_file, json);
-    }
 
-    println!(
-        "[+] Successfully switched to [{}]: {}",
-        res.applied_profile.name, res.applied_profile.display_name
-    );
-    println!(
-        "    CPU PL1/PL2: {:.0}W / {:.0}W",
-        res.applied_profile.cpu_pl1_w, res.applied_profile.cpu_pl2_w
-    );
-    println!("    GPU TGP: {:.0}W", res.applied_profile.gpu_tgp_w);
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        // Fallback to local root execution
+        let cpu = IntelRaplDriver::new(ctx.clone());
+        let gpu = NvidiaSmiDriver::default().with_ctx(ctx.clone());
+        let platform = AcpiPlatformDriver::new(ctx.clone());
+        let fan = FanDriver::new(ctx.clone());
+        let mgr = ProfileManager::new(cpu, gpu, platform, fan);
+
+        let res = mgr.apply_profile(mode)?;
+
+        // 若无守护进程在运行 (本地 root 执行模式)，持久化 Profile 锁定状态至磁盘
+        let state_file = ctx.resolve(mechrevo::daemon::DEFAULT_STATE_FILE_PATH);
+        if let Some(parent) = state_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let existing_state: mechrevo::daemon::DaemonState = if state_file.exists() {
+            std::fs::read_to_string(&state_file)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            mechrevo::daemon::DaemonState::default()
+        };
+        let updated_state = mechrevo::daemon::DaemonState {
+            charge_threshold: existing_state.charge_threshold,
+            manual_profile: Some(mode.to_string()),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&updated_state) {
+            let _ = std::fs::write(&state_file, json);
+        }
+
+        println!(
+            "[+] Successfully switched to [{}]: {}",
+            res.applied_profile.name, res.applied_profile.display_name
+        );
+        println!(
+            "    CPU PL1/PL2: {:.0}W / {:.0}W",
+            res.applied_profile.cpu_pl1_w, res.applied_profile.cpu_pl2_w
+        );
+        println!("    GPU TGP: {:.0}W", res.applied_profile.gpu_tgp_w);
+        Ok(())
+    }
 }
 
 fn cmd_battery(ctx: &SysfsContext, threshold: u32) -> Result<()> {
@@ -300,35 +313,67 @@ fn cmd_battery(ctx: &SysfsContext, threshold: u32) -> Result<()> {
         }
     }
 
-    let bat_drv = BatteryDriver::new(ctx.clone());
-    bat_drv.set_charge_threshold(threshold)?;
-
-    // 若无守护进程在运行 (本地 root 执行模式)，持久化电池阈值至磁盘
-    let state_file = ctx.resolve(mechrevo::daemon::DEFAULT_STATE_FILE_PATH);
-    if let Some(parent) = state_file.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    #[cfg(windows)]
+    {
+        let _ = ctx;
+        ensure_direct_ec_write_safe()?;
+        let backend = mechrevo::backend::windows::WindowsBackend::open()?;
+        backend.set_charge_threshold(threshold)?;
+        let state_file = mechrevo::daemon::default_state_file_path();
+        if let Some(parent) = state_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let existing_state: mechrevo::daemon::DaemonState = if state_file.exists() {
+            std::fs::read_to_string(&state_file)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            mechrevo::daemon::DaemonState::default()
+        };
+        let updated_state = mechrevo::daemon::DaemonState {
+            charge_threshold: Some(threshold),
+            manual_profile: existing_state.manual_profile,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&updated_state) {
+            let _ = std::fs::write(&state_file, json);
+        }
+        println!("[+] Battery charge threshold set to {}%", threshold);
+        Ok(())
     }
-    let existing_state: mechrevo::daemon::DaemonState = if state_file.exists() {
-        std::fs::read_to_string(&state_file)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    } else {
-        mechrevo::daemon::DaemonState::default()
-    };
-    let updated_state = mechrevo::daemon::DaemonState {
-        charge_threshold: Some(threshold),
-        manual_profile: existing_state.manual_profile,
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&updated_state) {
-        let _ = std::fs::write(&state_file, json);
-    }
 
-    println!(
-        "[+] Battery charge threshold set to {}% (Note: If battery continues charging past limit, toggle conservation mode once in BIOS/Windows to initialize EC register 0x087F)",
-        threshold
-    );
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let bat_drv = BatteryDriver::new(ctx.clone());
+        bat_drv.set_charge_threshold(threshold)?;
+
+        // 若无守护进程在运行 (本地 root 执行模式)，持久化电池阈值至磁盘
+        let state_file = ctx.resolve(mechrevo::daemon::DEFAULT_STATE_FILE_PATH);
+        if let Some(parent) = state_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let existing_state: mechrevo::daemon::DaemonState = if state_file.exists() {
+            std::fs::read_to_string(&state_file)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            mechrevo::daemon::DaemonState::default()
+        };
+        let updated_state = mechrevo::daemon::DaemonState {
+            charge_threshold: Some(threshold),
+            manual_profile: existing_state.manual_profile,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&updated_state) {
+            let _ = std::fs::write(&state_file, json);
+        }
+
+        println!(
+            "[+] Battery charge threshold set to {}% (Note: If battery continues charging past limit, toggle conservation mode once in BIOS/Windows to initialize EC register 0x087F)",
+            threshold
+        );
+        Ok(())
+    }
 }
 
 fn cmd_keyboard(ctx: &SysfsContext, brightness: u32) -> Result<()> {
@@ -342,10 +387,23 @@ fn cmd_keyboard(ctx: &SysfsContext, brightness: u32) -> Result<()> {
         }
     }
 
-    let kbd_drv = KeyboardDriver::new(ctx.clone());
-    kbd_drv.set_brightness_percent(brightness)?;
-    println!("[+] Keyboard brightness set to {}%", brightness);
-    Ok(())
+    #[cfg(windows)]
+    {
+        let _ = ctx;
+        ensure_direct_ec_write_safe()?;
+        let backend = mechrevo::backend::windows::WindowsBackend::open()?;
+        backend.set_keyboard_brightness(brightness)?;
+        println!("[+] Keyboard brightness set to {}%", brightness);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let kbd_drv = KeyboardDriver::new(ctx.clone());
+        kbd_drv.set_brightness_percent(brightness)?;
+        println!("[+] Keyboard brightness set to {}%", brightness);
+        Ok(())
+    }
 }
 
 fn cmd_fan_boost(ctx: &SysfsContext, state: &str) -> Result<()> {
@@ -360,8 +418,19 @@ fn cmd_fan_boost(ctx: &SysfsContext, state: &str) -> Result<()> {
         }
     }
 
-    let fan_drv = FanDriver::new(ctx.clone());
-    fan_drv.set_fan_boost(enable)?;
+    #[cfg(windows)]
+    {
+        let _ = ctx;
+        ensure_direct_ec_write_safe()?;
+        let backend = mechrevo::backend::windows::WindowsBackend::open()?;
+        backend.set_fan_boost(enable)?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let fan_drv = FanDriver::new(ctx.clone());
+        fan_drv.set_fan_boost(enable)?;
+    }
     let state_msg = if enable {
         "enabled (maximum cooling)"
     } else {
@@ -386,40 +455,79 @@ fn cmd_reload_profile(ctx: &SysfsContext) -> Result<()> {
         }
     }
 
-    eprintln!("[!] Warning: Daemon IPC unreachable during resume. Performing power-aware hardware state self-healing...");
-    let daemon = mechrevo::daemon::MechrevoDaemon::new(ctx.clone(), None);
-    let fallback_mode = if daemon.is_ac_online() {
-        "balanced"
-    } else {
-        "office"
-    };
-    let target_mode = daemon.manual_profile_override.as_deref().unwrap_or(fallback_mode);
+    #[cfg(windows)]
+    {
+        let _ = ctx;
+        ensure_direct_ec_write_safe()?;
+        let backend = mechrevo::backend::windows::WindowsBackend::open()?;
+        let mut daemon = mechrevo::daemon::MechrevoDaemon::with_backend(
+            Box::new(backend),
+            mechrevo::ipc::DEFAULT_IPC_ENDPOINT,
+            Some(mechrevo::daemon::default_state_file_path()),
+        );
+        let resp_str = daemon.handle_ipc_request(r#"{"action":"reload_profile"}"#);
+        let resp: IpcResponse = serde_json::from_str(&resp_str)
+            .map_err(|e| MechrevoError::Ipc(e.to_string()))?;
+        if resp.success {
+            println!("[+] {}", resp.message.unwrap_or_default());
+            Ok(())
+        } else {
+            Err(MechrevoError::HardwareInterface(
+                resp.error.unwrap_or_else(|| "Reload profile failed".to_string()),
+            ))
+        }
+    }
 
-    let cpu = IntelRaplDriver::new(ctx.clone());
-    let gpu = NvidiaSmiDriver::default().with_ctx(ctx.clone());
-    let platform = AcpiPlatformDriver::new(ctx.clone());
-    let fan = FanDriver::new(ctx.clone());
-    let mgr = ProfileManager::new(cpu, gpu, platform, fan);
-    let res = mgr.apply_profile(target_mode)?;
-    println!(
-        "[+] Hardware state self-healed: Applied [{}] profile ({})",
-        res.applied_profile.name, res.applied_profile.display_name
-    );
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        eprintln!("[!] Warning: Daemon IPC unreachable during resume. Performing power-aware hardware state self-healing...");
+        let daemon = mechrevo::daemon::MechrevoDaemon::new(ctx.clone(), None);
+        let fallback_mode = if daemon.is_ac_online() {
+            "balanced"
+        } else {
+            "office"
+        };
+        let target_mode = daemon.manual_profile_override.as_deref().unwrap_or(fallback_mode);
+
+        let cpu = IntelRaplDriver::new(ctx.clone());
+        let gpu = NvidiaSmiDriver::default().with_ctx(ctx.clone());
+        let platform = AcpiPlatformDriver::new(ctx.clone());
+        let fan = FanDriver::new(ctx.clone());
+        let mgr = ProfileManager::new(cpu, gpu, platform, fan);
+        let res = mgr.apply_profile(target_mode)?;
+        println!(
+            "[+] Hardware state self-healed: Applied [{}] profile ({})",
+            res.applied_profile.name, res.applied_profile.display_name
+        );
+        Ok(())
+    }
 }
 
 
 fn cmd_gui() -> Result<()> {
-    let mut candidate_paths = vec![
-        "/usr/local/bin/mechrevo-gui".to_string(),
-        "/usr/bin/mechrevo-gui".to_string(),
-        "./target/release/mechrevo-gui".to_string(),
-        "./target/debug/mechrevo-gui".to_string(),
-    ];
+    let exe_name = if cfg!(windows) {
+        "mechrevo-gui.exe"
+    } else {
+        "mechrevo-gui"
+    };
+
+    let mut candidate_paths = if cfg!(windows) {
+        vec![
+            format!("./target/release/{exe_name}"),
+            format!("./target/debug/{exe_name}"),
+        ]
+    } else {
+        vec![
+            "/usr/local/bin/mechrevo-gui".to_string(),
+            "/usr/bin/mechrevo-gui".to_string(),
+            "./target/release/mechrevo-gui".to_string(),
+            "./target/debug/mechrevo-gui".to_string(),
+        ]
+    };
 
     if let Ok(current_exe) = std::env::current_exe() {
         if let Some(parent) = current_exe.parent() {
-            let sibling = parent.join("mechrevo-gui");
+            let sibling = parent.join(exe_name);
             if sibling.exists() {
                 candidate_paths.insert(0, sibling.to_string_lossy().to_string());
             }
@@ -434,7 +542,7 @@ fn cmd_gui() -> Result<()> {
     let mut command = if let Some(path) = gui_cmd {
         std::process::Command::new(path)
     } else {
-        std::process::Command::new("mechrevo-gui")
+        std::process::Command::new(exe_name)
     };
 
     println!("[*] Launching MECHREVO Control Center GUI...");
@@ -478,7 +586,11 @@ fn main() {
         match e {
             MechrevoError::PermissionDenied => {
                 eprintln!("[!] Error: Permission denied.");
-                eprintln!("[!] Hint: Please run this command with 'sudo'.");
+                if cfg!(windows) {
+                    eprintln!("[!] Hint: Run as Administrator or start mechrevo-ctld service.");
+                } else {
+                    eprintln!("[!] Hint: Please run this command with 'sudo'.");
+                }
                 std::process::exit(13);
             }
             MechrevoError::InvalidParameter(msg) => {

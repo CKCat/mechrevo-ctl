@@ -152,36 +152,8 @@ pub fn parse_status_text(text: &str) -> SystemInfoReport {
     }
 }
 
-#[cfg(unix)]
 pub fn send_ipc_payload(req: &IpcRequest) -> Result<IpcResponse, String> {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-    use crate::daemon::DEFAULT_SOCKET_PATH;
-
-    let mut stream = UnixStream::connect(DEFAULT_SOCKET_PATH)
-        .map_err(|e| format!("无法连接后台守护进程 ({}): {}", DEFAULT_SOCKET_PATH, e))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|e| e.to_string())?;
-
-    let payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
-    stream
-        .write_all(payload.as_bytes())
-        .map_err(|e| e.to_string())?;
-    stream.shutdown(std::net::Shutdown::Write).ok();
-
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-
-    serde_json::from_slice::<IpcResponse>(&buf).map_err(|e| e.to_string())
-}
-
-#[cfg(not(unix))]
-pub fn send_ipc_payload(_req: &IpcRequest) -> Result<IpcResponse, String> {
-    Err("Windows 后台服务 Named Pipe 通道将在 Phase 1 启用".to_string())
+    crate::ipc::send_request(req, Duration::from_secs(2))
 }
 
 pub fn fetch_system_info() -> Result<SystemInfoReport, String> {

@@ -22,8 +22,34 @@ const STATIC_FONT_CANDIDATES: &[&str] = &[
     "/mnt/c/Windows/Fonts/simhei.ttf",
 ];
 
+/// Returns Windows system font paths prioritized for CJK rendering (`%WINDIR%\Fonts`).
+pub fn windows_font_candidates(windir: Option<&str>) -> Vec<std::path::PathBuf> {
+    let base = windir
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(r"C:\Windows");
+    let fonts_dir = std::path::Path::new(base).join("Fonts");
+    vec![
+        fonts_dir.join("msyh.ttc"),
+        fonts_dir.join("msyhbd.ttc"),
+        fonts_dir.join("simhei.ttf"),
+    ]
+}
+
 /// Configures fallback font definitions prioritizing CJK glyphs to prevent placeholder '?' boxes.
 pub fn setup_custom_fonts(ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        let windir = std::env::var("WINDIR").ok();
+        for path in windows_font_candidates(windir.as_deref()) {
+            if path.exists() {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    apply_cjk_font(ctx, bytes, &path.to_string_lossy());
+                    return;
+                }
+            }
+        }
+    }
+
     // Check static system paths first
     for path in STATIC_FONT_CANDIDATES {
         if std::path::Path::new(path).exists() {
@@ -107,6 +133,36 @@ mod tests {
                     assert!(galley.size().x > 10.0);
                 });
             }
+        }
+    }
+
+    #[test]
+    fn test_windows_font_candidates_and_live_load() {
+        let candidates = windows_font_candidates(Some(r"D:\Win"));
+        assert_eq!(
+            candidates,
+            vec![
+                std::path::PathBuf::from(r"D:\Win\Fonts\msyh.ttc"),
+                std::path::PathBuf::from(r"D:\Win\Fonts\msyhbd.ttc"),
+                std::path::PathBuf::from(r"D:\Win\Fonts\simhei.ttf"),
+            ]
+        );
+        let default_candidates = windows_font_candidates(None);
+        assert_eq!(
+            default_candidates[0],
+            std::path::PathBuf::from(r"C:\Windows\Fonts\msyh.ttc")
+        );
+
+        #[cfg(windows)]
+        {
+            let windir = std::env::var("WINDIR").ok();
+            let found = windows_font_candidates(windir.as_deref())
+                .into_iter()
+                .find(|p| p.exists());
+            assert!(
+                found.is_some(),
+                "At least one Windows CJK font (msyh.ttc/simhei.ttf) should exist"
+            );
         }
     }
 }

@@ -1,6 +1,8 @@
 //! Background daemon binary for MECHREVO hardware control.
 
+#[cfg(not(windows))]
 use mechrevo::daemon::MechrevoDaemon;
+#[cfg(not(windows))]
 use mechrevo::hal::SysfsContext;
 
 #[cfg(unix)]
@@ -238,11 +240,80 @@ fn run_daemon() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn run_daemon() -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use mechrevo::backend::windows::power::is_gcu_bridge_running;
+    use mechrevo::backend::windows::WindowsBackend;
+    use mechrevo::daemon::{default_state_file_path, MechrevoDaemon};
+    use mechrevo::ipc::{windows::run_pipe_server, DEFAULT_IPC_ENDPOINT};
+
+    if is_gcu_bridge_running() {
+        let msg = "检测到官方服务 GCUBridge 正在运行。为防止双服务并发写入 EC 寄存器引发硬件异常，mechrevo-ctld 已拒绝启动。请先停止并禁用 GCUBridge 服务后再运行。";
+        tracing::error!("{}", msg);
+        eprintln!("[!] Error: {msg}");
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, msg));
+    }
+
+    let backend = WindowsBackend::open().map_err(|e| {
+        std::io::Error::other(format!("Failed to open Windows hardware backend: {e}"))
+    })?;
+
+    let state_path = default_state_file_path();
+    let daemon = Arc::new(Mutex::new(MechrevoDaemon::with_backend(
+        Box::new(backend),
+        DEFAULT_IPC_ENDPOINT,
+        Some(state_path),
+    )));
+
+    {
+        let mut d = daemon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        d.evaluate_ac_state();
+    }
+
+    let running = Arc::new(AtomicBool::new(true));
+    let signal_flag = running.clone();
+    if let Err(e) = ctrlc::set_handler(move || {
+        signal_flag.store(false, Ordering::SeqCst);
+    }) {
+        tracing::warn!("Failed to install Ctrl-C handler: {}", e);
+    }
+
+    let monitor_running = running.clone();
+    let monitor_daemon = daemon.clone();
+    let monitor_handle = std::thread::spawn(move || {
+        while monitor_running.load(Ordering::SeqCst) {
+            for _ in 0..20 {
+                if !monitor_running.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let mut d = monitor_daemon
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            d.evaluate_ac_state();
+        }
+    });
+
+    tracing::info!("MECHREVO Windows control daemon running.");
+    let server_res = run_pipe_server(DEFAULT_IPC_ENDPOINT, daemon, running.clone());
+    running.store(false, Ordering::SeqCst);
+    let _ = monitor_handle.join();
+    tracing::info!("MECHREVO control daemon stopped.");
+    server_res
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn run_daemon() -> std::io::Result<()> {
     let ctx = SysfsContext::new();
     let mut daemon = MechrevoDaemon::new(ctx, None);
-    tracing::info!("MECHREVO control daemon running in stub/non-unix mode.");
+    tracing::info!("MECHREVO control daemon running in stub mode.");
     daemon.evaluate_ac_state();
     Ok(())
 }

@@ -1,7 +1,15 @@
-//! XDG desktop autostart entry management.
+//! Desktop autostart entry management (XDG on Unix, HKCU Run key on Windows).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(windows))]
+use std::path::PathBuf;
 
+/// Formats the Windows `HKCU\...\Run` command value for launching the minimized tray GUI.
+pub fn format_windows_run_command(exe_path: &Path) -> String {
+    format!("\"{}\" --minimized", exe_path.display())
+}
+
+#[cfg(not(windows))]
 /// Returns the standard XDG autostart path for the user desktop entry.
 pub fn get_autostart_path() -> Option<PathBuf> {
     if let Ok(config_home) = std::env::var("XDG_CONFIG_HOME") {
@@ -40,6 +48,7 @@ pub fn is_autostart_content_enabled(content: &str) -> bool {
 }
 
 /// Checks whether mechrevo-gui is configured to autostart upon user login.
+#[cfg(not(windows))]
 pub fn is_autostart_enabled() -> bool {
     // 1. Check user local autostart file first
     if let Some(user_path) = get_autostart_path() {
@@ -62,6 +71,7 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 /// Enables or disables autostart for the GUI desktop application.
+#[cfg(not(windows))]
 pub fn set_autostart(enabled: bool) -> Result<(), std::io::Error> {
     let path = get_autostart_path().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "未找到有效的用户配置目录 (~/.config)")
@@ -110,6 +120,139 @@ X-GNOME-Autostart-enabled=false
     Ok(())
 }
 
+#[cfg(windows)]
+mod win_autostart {
+    use std::io;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW,
+    };
+
+    use super::format_windows_run_command;
+
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE_NAME: &str = "MechrevoControlCenter";
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    struct OwnedHkey(HKEY);
+
+    impl Drop for OwnedHkey {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened via `RegOpenKeyExW` or `RegCreateKeyExW`.
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn is_autostart_enabled() -> bool {
+        let subkey_w = to_wide_null(RUN_SUBKEY);
+        let mut hkey: HKEY = null_mut();
+        // SAFETY: `subkey_w` is null-terminated UTF-16; `hkey` is wrapped in `OwnedHkey`.
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_READ,
+                &raw mut hkey,
+            )
+        };
+        if open_res != ERROR_SUCCESS || hkey.is_null() {
+            return false;
+        }
+        let _guard = OwnedHkey(hkey);
+
+        let val_w = to_wide_null(VALUE_NAME);
+        let mut value_type: u32 = 0;
+        let mut data_len: u32 = 0;
+        // SAFETY: Querying existence and byte length of the `REG_SZ` autostart value.
+        let res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                null(),
+                &raw mut value_type,
+                null_mut(),
+                &raw mut data_len,
+            )
+        };
+        res == ERROR_SUCCESS && value_type == REG_SZ && data_len > 2
+    }
+
+    pub fn set_autostart(enabled: bool) -> io::Result<()> {
+        let subkey_w = to_wide_null(RUN_SUBKEY);
+        let mut hkey: HKEY = null_mut();
+        // SAFETY: Opening/creating HKCU Run key with write access; closed by `OwnedHkey`.
+        let res = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                null(),
+                &raw mut hkey,
+                null_mut(),
+            )
+        };
+        if res != ERROR_SUCCESS || hkey.is_null() {
+            return Err(io::Error::from_raw_os_error(res as i32));
+        }
+        let _guard = OwnedHkey(hkey);
+
+        let val_w = to_wide_null(VALUE_NAME);
+        if enabled {
+            let exe = std::env::current_exe().unwrap_or_else(|_| Path::new("mechrevo-gui.exe").to_path_buf());
+            let cmd_w = to_wide_null(&format_windows_run_command(&exe));
+            let byte_len = u32::try_from(cmd_w.len() * 2)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Command path too long"))?;
+            // SAFETY: `cmd_w` is null-terminated UTF-16 and `byte_len` includes the trailing null terminator.
+            let set_res = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    cmd_w.as_ptr().cast::<u8>(),
+                    byte_len,
+                )
+            };
+            if set_res != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(set_res as i32));
+            }
+        } else {
+            // SAFETY: Deleting `MechrevoControlCenter` value; ignore `ERROR_FILE_NOT_FOUND`.
+            let del_res = unsafe { RegDeleteValueW(hkey, val_w.as_ptr()) };
+            if del_res != ERROR_SUCCESS && del_res != ERROR_FILE_NOT_FOUND {
+                return Err(io::Error::from_raw_os_error(del_res as i32));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub fn is_autostart_enabled() -> bool {
+    win_autostart::is_autostart_enabled()
+}
+
+#[cfg(windows)]
+pub fn set_autostart(enabled: bool) -> Result<(), std::io::Error> {
+    win_autostart::set_autostart(enabled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +270,12 @@ mod tests {
 
         let gnome_enabled = "[Desktop Entry]\nType=Application\nX-GNOME-Autostart-enabled=true\n";
         assert!(is_autostart_content_enabled(gnome_enabled));
+    }
+
+    #[test]
+    fn test_windows_run_command_formatting() {
+        let cmd = format_windows_run_command(Path::new(r"C:\Program Files\Mechrevo\mechrevo-gui.exe"));
+        assert_eq!(cmd, r#""C:\Program Files\Mechrevo\mechrevo-gui.exe" --minimized"#);
     }
 }
 
