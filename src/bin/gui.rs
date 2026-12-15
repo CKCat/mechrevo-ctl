@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Native GUI binary for MECHREVO Control Center.
 //! Ultra-lightweight, high-performance, native Rust GUI using eframe/egui.
 

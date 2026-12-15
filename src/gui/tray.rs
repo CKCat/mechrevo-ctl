@@ -1,4 +1,4 @@
-//! System tray integration via ksni.
+//! System tray integration (`ksni` on Linux, `tray-icon` + `muda` on Windows).
 
 use std::sync::mpsc::Sender;
 use eframe::egui;
@@ -62,10 +62,75 @@ pub fn format_tray_tooltip(
     )
 }
 
+/// Generates a 32x32 RGBA8 tray icon badge tinted by the active performance profile.
+pub fn generate_tray_icon_rgba(profile: &str) -> Vec<u8> {
+    const SIZE: usize = 32;
+    let accent: [u8; 4] = match profile {
+        "turbo" => [244, 63, 94, 255],    // Crimson/Rose accent
+        "office" => [34, 197, 94, 255],   // Emerald green accent
+        _ => [0, 210, 184, 255],          // Mechrevo cyan accent
+    };
+    let bg: [u8; 4] = [18, 22, 28, 255];
+
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let center = 15.5_f32;
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * SIZE + x) * 4;
+
+            if dist <= 14.5 {
+                let is_ring = (11.5..=14.5).contains(&dist);
+                // Crisp 15px-tall stylized 'M' glyph centered in the badge
+                let in_left_bar = (8..=10).contains(&x) && (9..=22).contains(&y);
+                let in_right_bar = (21..=23).contains(&x) && (9..=22).contains(&y);
+                let in_left_diag = (11..=15).contains(&x) && {
+                    let expected_y = 9 + (x - 10) * 2;
+                    y >= expected_y && y <= expected_y + 2 && y <= 19
+                };
+                let in_right_diag = (16..=20).contains(&x) && {
+                    let expected_y = 9 + (21 - x) * 2;
+                    y >= expected_y && y <= expected_y + 2 && y <= 19
+                };
+
+                let pixel = if is_ring || in_left_bar || in_right_bar || in_left_diag || in_right_diag
+                {
+                    accent
+                } else {
+                    bg
+                };
+                rgba[idx..idx + 4].copy_from_slice(&pixel);
+            }
+        }
+    }
+    rgba
+}
+
+/// Maps a native tray menu item identifier into a `TrayCommand`.
+pub fn map_tray_menu_id(id: &str, current_fan_boost: bool) -> Option<TrayCommand> {
+    match id {
+        "profile_turbo" => Some(TrayCommand::SetProfile("turbo".to_string())),
+        "profile_balanced" => Some(TrayCommand::SetProfile("balanced".to_string())),
+        "profile_office" => Some(TrayCommand::SetProfile("office".to_string())),
+        "fan_boost" => Some(TrayCommand::SetFanBoost(!current_fan_boost)),
+        "bat_80" => Some(TrayCommand::SetBattery(80)),
+        "bat_100" => Some(TrayCommand::SetBattery(100)),
+        "bat_60" => Some(TrayCommand::SetBattery(60)),
+        "show_window" => Some(TrayCommand::ShowWindow),
+        "quit" => Some(TrayCommand::Quit),
+        _ => None,
+    }
+}
+
 /// Cross-platform system tray handle abstraction.
 pub struct TrayServiceHandle {
     #[cfg(target_os = "linux")]
     inner: ksni::blocking::Handle<MechrevoTray>,
+    #[cfg(windows)]
+    inner: win_tray::WinTrayHandle,
 }
 
 impl TrayServiceHandle {
@@ -77,9 +142,14 @@ impl TrayServiceHandle {
             .map_err(|e| e.to_string())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    pub fn spawn(tray: MechrevoTray) -> Result<Self, String> {
+        win_tray::WinTrayHandle::spawn(tray).map(|inner| Self { inner })
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
     pub fn spawn(_tray: MechrevoTray) -> Result<Self, String> {
-        Err("Windows 原生托盘服务将在 Phase 1 启用".to_string())
+        Err("System tray is not supported on this platform".to_string())
     }
 
     #[cfg(target_os = "linux")]
@@ -90,7 +160,15 @@ impl TrayServiceHandle {
         let _ = self.inner.update(f);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    pub fn update<F>(&self, f: F)
+    where
+        F: FnOnce(&mut MechrevoTray) + Send + 'static,
+    {
+        self.inner.update(f);
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
     pub fn update<F>(&self, _f: F)
     where
         F: FnOnce(&mut MechrevoTray) + Send + 'static,
@@ -102,8 +180,333 @@ impl TrayServiceHandle {
         let _ = self.inner.shutdown();
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    pub fn shutdown(self) {
+        self.inner.shutdown();
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
     pub fn shutdown(self) {}
+}
+
+#[cfg(windows)]
+mod win_tray {
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+
+    use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_APP, WM_QUIT,
+    };
+
+    use super::{format_tray_tooltip, generate_tray_icon_rgba, map_tray_menu_id, MechrevoTray, TrayCommand};
+
+    const WM_APP_TRAY_CMD: u32 = WM_APP + 1;
+
+    enum WinTrayMsg {
+        Update(Box<dyn FnOnce(&mut MechrevoTray) + Send>),
+        Shutdown,
+    }
+
+    struct WinMenuItems {
+        turbo: CheckMenuItem,
+        balanced: CheckMenuItem,
+        office: CheckMenuItem,
+        fan_boost: CheckMenuItem,
+        bat_80: CheckMenuItem,
+        bat_100: CheckMenuItem,
+        bat_60: CheckMenuItem,
+    }
+
+    impl WinMenuItems {
+        fn sync(&self, state: &MechrevoTray) {
+            self.turbo.set_checked(state.active_profile == "turbo");
+            self.balanced.set_checked(state.active_profile == "balanced");
+            self.office.set_checked(state.active_profile == "office");
+            self.fan_boost.set_checked(state.fan_boost);
+
+            let th = state.battery_th.unwrap_or(80);
+            self.bat_60.set_checked(th <= 65);
+            self.bat_80.set_checked((66..=85).contains(&th));
+            self.bat_100.set_checked(th > 85);
+        }
+    }
+
+    pub struct WinTrayHandle {
+        cmd_tx: Sender<WinTrayMsg>,
+        thread_id: u32,
+        join_handle: Option<JoinHandle<()>>,
+    }
+
+    impl WinTrayHandle {
+        pub fn spawn(initial: MechrevoTray) -> Result<Self, String> {
+            let (cmd_tx, cmd_rx) = mpsc::channel::<WinTrayMsg>();
+            let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+
+            let handle = thread::Builder::new()
+                .name("mechrevo-win-tray".to_string())
+                .spawn(move || {
+                    run_tray_loop(initial, cmd_rx, ready_tx);
+                })
+                .map_err(|e| format!("Failed to spawn Windows tray thread: {e}"))?;
+
+            let thread_id = ready_rx
+                .recv()
+                .map_err(|_| "Windows tray thread exited before initialization".to_string())??;
+
+            Ok(Self {
+                cmd_tx,
+                thread_id,
+                join_handle: Some(handle),
+            })
+        }
+
+        pub fn update<F>(&self, f: F)
+        where
+            F: FnOnce(&mut MechrevoTray) + Send + 'static,
+        {
+            if self.cmd_tx.send(WinTrayMsg::Update(Box::new(f))).is_ok() {
+                // SAFETY: `self.thread_id` is a live Win32 thread running a message loop.
+                unsafe {
+                    PostThreadMessageW(self.thread_id, WM_APP_TRAY_CMD, 0, 0);
+                }
+            }
+        }
+
+        pub fn shutdown(mut self) {
+            let _ = self.cmd_tx.send(WinTrayMsg::Shutdown);
+            // SAFETY: Posting `WM_QUIT` terminates `GetMessageW` on the tray message-loop thread.
+            unsafe {
+                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            }
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn build_icon(profile: &str) -> Result<Icon, String> {
+        let rgba = generate_tray_icon_rgba(profile);
+        Icon::from_rgba(rgba, 32, 32).map_err(|e| format!("Failed to build tray icon: {e}"))
+    }
+
+    fn sync_tray_ui(
+        tray_icon: &TrayIcon,
+        items: &WinMenuItems,
+        state: &MechrevoTray,
+        profile_changed: bool,
+    ) {
+        items.sync(state);
+        let (title, desc) = format_tray_tooltip(
+            &state.active_profile,
+            state.cpu_temp,
+            state.gpu_temp,
+            state.gpu_d3cold,
+            state.ac_online,
+            state.fan_boost,
+        );
+        let _ = tray_icon.set_tooltip(Some(format!("{title}\n{desc}")));
+        if profile_changed {
+            if let Ok(icon) = build_icon(&state.active_profile) {
+                let _ = tray_icon.set_icon(Some(icon));
+            }
+        }
+    }
+
+    fn run_tray_loop(
+        mut state: MechrevoTray,
+        cmd_rx: mpsc::Receiver<WinTrayMsg>,
+        ready_tx: mpsc::Sender<Result<u32, String>>,
+    ) {
+        let menu = Menu::new();
+        let turbo = CheckMenuItem::with_id(
+            "profile_turbo",
+            "狂暴满血 (Turbo 105W/140W)",
+            true,
+            state.active_profile == "turbo",
+            None,
+        );
+        let balanced = CheckMenuItem::with_id(
+            "profile_balanced",
+            "日常平衡 (Balanced 75W/115W)",
+            true,
+            state.active_profile == "balanced",
+            None,
+        );
+        let office = CheckMenuItem::with_id(
+            "profile_office",
+            "办公静音 (Office 45W/0W)",
+            true,
+            state.active_profile == "office",
+            None,
+        );
+        let fan_boost = CheckMenuItem::with_id(
+            "fan_boost",
+            "双风扇 100% 极限强冷 (Fan Boost)",
+            true,
+            state.fan_boost,
+            None,
+        );
+
+        let th = state.battery_th.unwrap_or(80);
+        let bat_80 = CheckMenuItem::with_id(
+            "bat_80",
+            "80% 常年插电养护 (推荐)",
+            true,
+            (66..=85).contains(&th),
+            None,
+        );
+        let bat_100 =
+            CheckMenuItem::with_id("bat_100", "100% 满电出行备战", true, th > 85, None);
+        let bat_60 = CheckMenuItem::with_id("bat_60", "60% 深度存放养护", true, th <= 65, None);
+
+        let bat_submenu = Submenu::new("电池健康与充电养护", true);
+        if let Err(e) = bat_submenu.append_items(&[&bat_80, &bat_100, &bat_60]) {
+            let _ = ready_tx.send(Err(format!("Failed to build battery submenu: {e}")));
+            return;
+        }
+
+        let show_window = MenuItem::with_id("show_window", "打开控制中心主界面", true, None);
+        let quit_item = MenuItem::with_id("quit", "彻底退出", true, None);
+        let sep1 = PredefinedMenuItem::separator();
+        let sep2 = PredefinedMenuItem::separator();
+        let sep3 = PredefinedMenuItem::separator();
+
+        if let Err(e) = menu.append_items(&[
+            &turbo,
+            &balanced,
+            &office,
+            &sep1,
+            &fan_boost,
+            &sep2,
+            &bat_submenu,
+            &sep3,
+            &show_window,
+            &quit_item,
+        ]) {
+            let _ = ready_tx.send(Err(format!("Failed to build tray menu: {e}")));
+            return;
+        }
+
+        let items = WinMenuItems {
+            turbo,
+            balanced,
+            office,
+            fan_boost,
+            bat_80,
+            bat_100,
+            bat_60,
+        };
+
+        let icon = match build_icon(&state.active_profile) {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
+
+        let (title, desc) = format_tray_tooltip(
+            &state.active_profile,
+            state.cpu_temp,
+            state.gpu_temp,
+            state.gpu_d3cold,
+            state.ac_online,
+            state.fan_boost,
+        );
+
+        let tray_icon = match TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip(format!("{title}\n{desc}"))
+            .with_menu(Box::new(menu))
+            .build()
+        {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("Failed to create Windows TrayIcon: {e}")));
+                return;
+            }
+        };
+
+        let shared_tx = Arc::new(Mutex::new(state.tray_tx.clone()));
+        let fan_boost_flag = Arc::new(AtomicBool::new(state.fan_boost));
+
+        let click_tx = shared_tx.clone();
+        let click_ctx = state.ctx.clone();
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                if let Ok(tx) = click_tx.lock() {
+                    let _ = tx.send(TrayCommand::ToggleWindow);
+                }
+                click_ctx.request_repaint();
+            }
+        }));
+
+        let menu_tx = shared_tx;
+        let menu_ctx = state.ctx.clone();
+        let menu_boost = fan_boost_flag.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            if let Some(cmd) = map_tray_menu_id(event.id.as_ref(), menu_boost.load(Ordering::Relaxed)) {
+                if let Ok(tx) = menu_tx.lock() {
+                    let _ = tx.send(cmd);
+                }
+                menu_ctx.request_repaint();
+            }
+        })));
+
+        // SAFETY: `GetCurrentThreadId` returns the Win32 thread ID of the message loop thread.
+        let tid = unsafe { GetCurrentThreadId() };
+        let _ = ready_tx.send(Ok(tid));
+
+        // SAFETY: `MSG` is a POD Win32 struct filled by `GetMessageW`.
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        // SAFETY: Standard Win32 blocking message loop on the tray owner thread (0% idle CPU).
+        while unsafe { GetMessageW(&raw mut msg, null_mut(), 0, 0) } > 0 {
+            if msg.message == WM_APP_TRAY_CMD {
+                let mut should_quit = false;
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        WinTrayMsg::Update(f) => {
+                            let prev_profile = state.active_profile.clone();
+                            f(&mut state);
+                            fan_boost_flag.store(state.fan_boost, Ordering::Relaxed);
+                            sync_tray_ui(
+                                &tray_icon,
+                                &items,
+                                &state,
+                                prev_profile != state.active_profile,
+                            );
+                        }
+                        WinTrayMsg::Shutdown => {
+                            should_quit = true;
+                        }
+                    }
+                }
+                if should_quit {
+                    break;
+                }
+            }
+            // SAFETY: Translating and dispatching messages belonging to this thread's hidden tray/menu windows.
+            unsafe {
+                TranslateMessage(&raw const msg);
+                DispatchMessageW(&raw const msg);
+            }
+        }
+
+        drop(tray_icon);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -316,6 +719,68 @@ mod tests {
         let (title, desc) = format_tray_tooltip("balanced", Some(48), None, false, false, false);
         assert_eq!(title, "机械革命控制中心 - 日常平衡 (75W/115W)");
         assert_eq!(desc, "CPU: 48°C | GPU: 离线 | 电池供电");
+    }
+
+    #[test]
+    fn test_generate_tray_icon_rgba() {
+        let balanced = generate_tray_icon_rgba("balanced");
+        let turbo = generate_tray_icon_rgba("turbo");
+        let office = generate_tray_icon_rgba("office");
+
+        assert_eq!(balanced.len(), 32 * 32 * 4);
+        assert_eq!(turbo.len(), 32 * 32 * 4);
+        assert_eq!(office.len(), 32 * 32 * 4);
+        assert_ne!(balanced, turbo, "Turbo icon must have distinct accent tint");
+        assert_ne!(balanced, office, "Office icon must have distinct accent tint");
+        assert!(
+            balanced.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+            "Icon must have visible pixels"
+        );
+    }
+
+    #[test]
+    fn test_map_tray_menu_id() {
+        assert!(matches!(
+            map_tray_menu_id("profile_turbo", false),
+            Some(TrayCommand::SetProfile(ref p)) if p == "turbo"
+        ));
+        assert!(matches!(
+            map_tray_menu_id("profile_balanced", false),
+            Some(TrayCommand::SetProfile(ref p)) if p == "balanced"
+        ));
+        assert!(matches!(
+            map_tray_menu_id("profile_office", false),
+            Some(TrayCommand::SetProfile(ref p)) if p == "office"
+        ));
+        assert!(matches!(
+            map_tray_menu_id("fan_boost", false),
+            Some(TrayCommand::SetFanBoost(true))
+        ));
+        assert!(matches!(
+            map_tray_menu_id("fan_boost", true),
+            Some(TrayCommand::SetFanBoost(false))
+        ));
+        assert!(matches!(
+            map_tray_menu_id("bat_80", false),
+            Some(TrayCommand::SetBattery(80))
+        ));
+        assert!(matches!(
+            map_tray_menu_id("bat_100", false),
+            Some(TrayCommand::SetBattery(100))
+        ));
+        assert!(matches!(
+            map_tray_menu_id("bat_60", false),
+            Some(TrayCommand::SetBattery(60))
+        ));
+        assert!(matches!(
+            map_tray_menu_id("show_window", false),
+            Some(TrayCommand::ShowWindow)
+        ));
+        assert!(matches!(
+            map_tray_menu_id("quit", false),
+            Some(TrayCommand::Quit)
+        ));
+        assert!(map_tray_menu_id("unknown", false).is_none());
     }
 }
 
