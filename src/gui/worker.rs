@@ -8,6 +8,10 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
+use crate::backend::windows::devices;
+use crate::backend::windows::display::{self, DisplayRefreshInfo};
+use crate::backend::windows::sysinfo;
+use crate::backend::{HardwareSwitch, HardwareSwitchesState, MuxMode, SystemHardwareInfo};
 use crate::daemon::{IpcRequest, IpcResponse, SystemInfoReport};
 
 use super::autostart::set_autostart;
@@ -21,11 +25,23 @@ pub enum IpcAction {
     SetFanBoost(bool),
     SetAutostart(bool),
     Refresh,
+    FetchPhase2State,
+    SetMux(MuxMode),
+    SetSwitch(HardwareSwitch, bool),
+    SetRefreshRate(u32),
+    FetchDetailedSysInfo,
 }
 
 #[derive(Clone, Debug)]
 pub enum IpcResult {
     Info(Box<SystemInfoReport>),
+    Phase2State {
+        mux: Option<MuxMode>,
+        mux_error: Option<String>,
+        switches: HardwareSwitchesState,
+        display: Option<DisplayRefreshInfo>,
+    },
+    DetailedSysInfo(Box<SystemHardwareInfo>),
     ActionResponse { success: bool, message: String },
     Error(String),
 }
@@ -175,6 +191,54 @@ pub fn fetch_system_info() -> Result<SystemInfoReport, String> {
         }
     }
     Err(resp.error.unwrap_or_else(|| "获取硬件数据失败".to_string()))
+}
+
+fn collect_phase2_state() -> IpcResult {
+    let (mux, mux_error) = match send_ipc_payload(&IpcRequest::GetMux) {
+        Ok(resp) if resp.success => {
+            let parsed = resp
+                .message
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<MuxMode>(s).ok());
+            (parsed, None)
+        }
+        Ok(resp) => (None, resp.error),
+        Err(e) => (None, Some(e)),
+    };
+
+    let mut switches = match send_ipc_payload(&IpcRequest::GetSwitches) {
+        Ok(resp) if resp.success => resp
+            .message
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<HardwareSwitchesState>(s).ok())
+            .unwrap_or_default(),
+        _ => HardwareSwitchesState::default(),
+    };
+    if switches.num_lock.is_none() {
+        switches.num_lock = devices::get_num_lock_state();
+    }
+
+    let display = display::query_primary_display_refresh().ok();
+
+    IpcResult::Phase2State {
+        mux,
+        mux_error,
+        switches,
+        display,
+    }
+}
+
+fn fetch_detailed_sysinfo() -> Result<SystemHardwareInfo, String> {
+    if let Ok(resp) = send_ipc_payload(&IpcRequest::GetDetailedSysInfo) {
+        if resp.success {
+            if let Some(ref json) = resp.message {
+                if let Ok(info) = serde_json::from_str::<SystemHardwareInfo>(json) {
+                    return Ok(info);
+                }
+            }
+        }
+    }
+    sysinfo::collect_system_hardware_info().map_err(|e| e.to_string())
 }
 
 pub struct WorkerChannels {
@@ -368,6 +432,86 @@ pub fn spawn_worker(
                                     "配置开机自启失败: {}",
                                     e
                                 )));
+                            }
+                        }
+                        wake_ui();
+                    }
+                    IpcAction::FetchPhase2State => {
+                        let _ = result_tx.send(collect_phase2_state());
+                        wake_ui();
+                    }
+                    IpcAction::SetMux(mode) => {
+                        match send_ipc_payload(&IpcRequest::SetMux { mode }) {
+                            Ok(r) => {
+                                let _ = result_tx.send(IpcResult::ActionResponse {
+                                    success: r.success,
+                                    message: r.message.or(r.error).unwrap_or_default(),
+                                });
+                                let _ = result_tx.send(collect_phase2_state());
+                            }
+                            Err(e) => {
+                                let _ = result_tx.send(IpcResult::Error(e));
+                            }
+                        }
+                        wake_ui();
+                    }
+                    IpcAction::SetSwitch(switch, enable) => {
+                        if switch.is_session_local() {
+                            match devices::set_num_lock_state(enable) {
+                                Ok(()) => {
+                                    let _ = result_tx.send(IpcResult::ActionResponse {
+                                        success: true,
+                                        message: format!(
+                                            "Switch {} set to {}",
+                                            switch,
+                                            if enable { "on" } else { "off" }
+                                        ),
+                                    });
+                                    let _ = result_tx.send(collect_phase2_state());
+                                }
+                                Err(e) => {
+                                    let _ = result_tx.send(IpcResult::Error(e.to_string()));
+                                }
+                            }
+                        } else {
+                            match send_ipc_payload(&IpcRequest::SetSwitch { switch, enable }) {
+                                Ok(r) => {
+                                    let _ = result_tx.send(IpcResult::ActionResponse {
+                                        success: r.success,
+                                        message: r.message.or(r.error).unwrap_or_default(),
+                                    });
+                                    let _ = result_tx.send(collect_phase2_state());
+                                }
+                                Err(e) => {
+                                    let _ = result_tx.send(IpcResult::Error(e));
+                                }
+                            }
+                        }
+                        wake_ui();
+                    }
+                    IpcAction::SetRefreshRate(hz) => {
+                        match display::set_primary_display_refresh(hz) {
+                            Ok(()) => {
+                                let _ = result_tx.send(IpcResult::ActionResponse {
+                                    success: true,
+                                    message: format!("Refresh rate set to {} Hz", hz),
+                                });
+                                let _ = result_tx.send(collect_phase2_state());
+                            }
+                            Err(e) => {
+                                let _ = result_tx.send(IpcResult::Error(e.to_string()));
+                            }
+                        }
+                        wake_ui();
+                    }
+                    IpcAction::FetchDetailedSysInfo => {
+                        match fetch_detailed_sysinfo() {
+                            Ok(info) => {
+                                let _ = result_tx
+                                    .send(IpcResult::DetailedSysInfo(Box::new(info)));
+                            }
+                            Err(e) => {
+                                let _ = result_tx.send(IpcResult::Error(e));
                             }
                         }
                         wake_ui();

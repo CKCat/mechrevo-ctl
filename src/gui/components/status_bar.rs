@@ -73,6 +73,21 @@ pub fn format_status_message(raw: &str, is_err: bool) -> (String, Option<String>
             format!("已成功设置键盘背光亮度: {}%", br),
             None,
         )
+    } else if raw.contains("MUX mode set to ") {
+        (
+            "已更新 UEFI 双显三模设置".to_string(),
+            Some(format!("{raw}（已保存出厂 NVRAM 备份，重启系统后生效）")),
+        )
+    } else if raw.contains("Refresh rate set to ") {
+        (
+            "主屏幕刷新率已切换".to_string(),
+            Some(raw.to_string()),
+        )
+    } else if raw.starts_with("Switch ") {
+        (
+            "硬件开关状态已更新".to_string(),
+            Some(raw.to_string()),
+        )
     } else {
         (raw.to_string(), None)
     }
@@ -236,5 +251,16 @@ mod tests {
         let (title, detail) = format_status_message("Permission denied when writing battery threshold", true);
         assert!(title.contains("电池充电养护阈值配置失败") || title.contains("权限不足"));
         assert!(detail.is_some());
+
+        // Phase 2 responses
+        let (title, detail) = format_status_message("MUX mode set to 独显直连 (dgpu) (需重启电脑生效)", false);
+        assert!(title.contains("双显三模"));
+        assert!(detail.unwrap().contains("重启"));
+
+        let (title, _) = format_status_message("Refresh rate set to 60 Hz", false);
+        assert!(title.contains("刷新率"));
+
+        let (title, _) = format_status_message("Switch win-lock set to on", false);
+        assert!(title.contains("开关"));
     }
 }

@@ -6,20 +6,32 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
+use crate::backend::windows::display::{DisplayPrefs, DisplayRefreshInfo, RefreshPolicy};
+use crate::backend::{HardwareSwitchesState, MuxMode, SystemHardwareInfo};
 use crate::daemon::SystemInfoReport;
 
 use super::autostart::is_autostart_enabled;
 use super::components::battery::render_battery_section;
 use super::components::cooling::render_cooling_section;
+use super::components::general::render_general_tab;
 use super::components::keyboard::render_keyboard_section;
 use super::components::profile_cards::render_profile_section;
+use super::components::render_pill_button;
 use super::components::status_bar::render_status_bar;
+use super::components::sysinfo::render_sysinfo_tab;
 use super::components::telemetry::render_telemetry_section;
 use super::fonts::setup_custom_fonts;
 use super::icons;
 use super::theme;
 use super::tray::{MechrevoTray, TrayCommand, TrayServiceHandle};
 use super::worker::{spawn_worker, IpcAction, IpcResult, WorkerChannels};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuiTab {
+    Performance,
+    General,
+    SysInfo,
+}
 
 pub struct MechrevoGuiApp {
     info: Option<SystemInfoReport>,
@@ -32,6 +44,16 @@ pub struct MechrevoGuiApp {
     custom_battery_th: u32,
     custom_kbd_br: u32,
     is_loading: bool,
+    active_tab: GuiTab,
+    phase2_loaded_once: bool,
+    mux_mode: Option<MuxMode>,
+    mux_error: Option<String>,
+    switches: HardwareSwitchesState,
+    display_info: Option<DisplayRefreshInfo>,
+    display_prefs: DisplayPrefs,
+    detailed_sysinfo: Option<SystemHardwareInfo>,
+    sysinfo_loading: bool,
+    last_ac_online: Option<bool>,
     tray_handle: Arc<Mutex<Option<TrayServiceHandle>>>,
     tray_rx: Receiver<TrayCommand>,
     pub window_visible: bool,
@@ -82,6 +104,11 @@ impl MechrevoGuiApp {
             auto_refresh_active,
         } = spawn_worker(cc.egui_ctx.clone(), shared_tray.clone());
 
+        let display_prefs = DisplayPrefs::load_default();
+        if display_prefs.auto_refresh_dc {
+            let _ = action_tx.send(IpcAction::FetchPhase2State);
+        }
+
         Self {
             info: None,
             action_tx,
@@ -93,6 +120,16 @@ impl MechrevoGuiApp {
             custom_battery_th: 80,
             custom_kbd_br: 50,
             is_loading: false,
+            active_tab: GuiTab::Performance,
+            phase2_loaded_once: false,
+            mux_mode: None,
+            mux_error: None,
+            switches: HardwareSwitchesState::default(),
+            display_info: None,
+            display_prefs,
+            detailed_sysinfo: None,
+            sysinfo_loading: false,
+            last_ac_online: None,
             tray_handle: shared_tray,
             tray_rx,
             window_visible: true,
@@ -177,12 +214,41 @@ impl eframe::App for MechrevoGuiApp {
                 IpcResult::Info(info) => {
                     self.custom_battery_th = info.battery_threshold.unwrap_or(self.custom_battery_th);
                     self.custom_kbd_br = info.keyboard_brightness.unwrap_or(self.custom_kbd_br);
+                    if let Some(ref disp) = self.display_info {
+                        if let Some(target_hz) = RefreshPolicy::evaluate_ac_transition(
+                            self.last_ac_online,
+                            info.ac_online,
+                            &mut self.display_prefs,
+                            disp,
+                        ) {
+                            let _ = self.display_prefs.save_default();
+                            let _ = self.action_tx.send(IpcAction::SetRefreshRate(target_hz));
+                        }
+                    }
+                    self.last_ac_online = Some(info.ac_online);
                     self.info = Some(*info);
+                }
+                IpcResult::Phase2State {
+                    mux,
+                    mux_error,
+                    switches,
+                    display,
+                } => {
+                    self.phase2_loaded_once = true;
+                    self.mux_mode = mux;
+                    self.mux_error = mux_error;
+                    self.switches = switches;
+                    self.display_info = display;
+                }
+                IpcResult::DetailedSysInfo(hw) => {
+                    self.sysinfo_loading = false;
+                    self.detailed_sysinfo = Some(*hw);
                 }
                 IpcResult::ActionResponse { success, message } => {
                     self.status_message = Some((message, !success, Instant::now()));
                 }
                 IpcResult::Error(err) => {
+                    self.sysinfo_loading = false;
                     self.status_message = Some((err, true, Instant::now()));
                 }
             }
@@ -313,6 +379,40 @@ impl eframe::App for MechrevoGuiApp {
                         }
                     });
                 });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                    let tabs = [
+                        (GuiTab::Performance, "性能与散热"),
+                        (GuiTab::General, "常规与设备"),
+                        (GuiTab::SysInfo, "系统信息"),
+                    ];
+                    for (tab, label) in tabs {
+                        if render_pill_button(
+                            ui,
+                            label,
+                            self.active_tab == tab,
+                            theme::ACCENT_CYAN,
+                        ) {
+                            self.active_tab = tab;
+                            match tab {
+                                GuiTab::Performance => {}
+                                GuiTab::General => {
+                                    if !self.phase2_loaded_once {
+                                        let _ = self.action_tx.send(IpcAction::FetchPhase2State);
+                                    }
+                                }
+                                GuiTab::SysInfo => {
+                                    if self.detailed_sysinfo.is_none() && !self.sysinfo_loading {
+                                        self.sysinfo_loading = true;
+                                        let _ = self.action_tx.send(IpcAction::FetchDetailedSysInfo);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
             });
 
         // 3. Central Scrollable Content
@@ -326,47 +426,65 @@ impl eframe::App for MechrevoGuiApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let active_profile = self.info.as_ref().map(|i| i.active_profile.as_str()).unwrap_or("balanced");
-                        let is_boost = self.info.as_ref().and_then(|i| i.fan_boost).unwrap_or(false);
-                        let (bat_pct, bat_status, bat_th) = self.info.as_ref()
-                            .map(|i| (
-                                i.battery_percent.unwrap_or(100),
-                                i.battery_status.as_deref().unwrap_or("Full"),
-                                i.battery_threshold.unwrap_or(80),
-                            ))
-                            .unwrap_or((100, "Full", 80));
-                        let kbd_br = self.info.as_ref().and_then(|i| i.keyboard_brightness).unwrap_or(50);
+                        match self.active_tab {
+                            GuiTab::Performance => {
+                                let active_profile = self.info.as_ref().map(|i| i.active_profile.as_str()).unwrap_or("balanced");
+                                let is_boost = self.info.as_ref().and_then(|i| i.fan_boost).unwrap_or(false);
+                                let (bat_pct, bat_status, bat_th) = self.info.as_ref()
+                                    .map(|i| (
+                                        i.battery_percent.unwrap_or(100),
+                                        i.battery_status.as_deref().unwrap_or("Full"),
+                                        i.battery_threshold.unwrap_or(80),
+                                    ))
+                                    .unwrap_or((100, "Full", 80));
+                                let kbd_br = self.info.as_ref().and_then(|i| i.keyboard_brightness).unwrap_or(50);
 
-                        // Module 1: Performance Release Profiles
-                        render_profile_section(ui, active_profile, &self.action_tx);
-                        ui.add_space(theme::SPACING_SECTION);
+                                render_profile_section(ui, active_profile, &self.action_tx);
+                                ui.add_space(theme::SPACING_SECTION);
 
-                        // Module 2: Cooling & Fan Boost
-                        render_cooling_section(ui, is_boost, &self.action_tx);
-                        ui.add_space(theme::SPACING_SECTION);
+                                render_cooling_section(ui, is_boost, &self.action_tx);
+                                ui.add_space(theme::SPACING_SECTION);
 
-                        // Module 3: Battery Conservation
-                        render_battery_section(
-                            ui,
-                            bat_pct,
-                            bat_status,
-                            bat_th,
-                            &mut self.custom_battery_th,
-                            &self.action_tx,
-                        );
-                        ui.add_space(theme::SPACING_SECTION);
+                                render_battery_section(
+                                    ui,
+                                    bat_pct,
+                                    bat_status,
+                                    bat_th,
+                                    &mut self.custom_battery_th,
+                                    &self.action_tx,
+                                );
+                                ui.add_space(theme::SPACING_SECTION);
 
-                        // Module 4: Keyboard Backlight
-                        render_keyboard_section(
-                            ui,
-                            kbd_br,
-                            &mut self.custom_kbd_br,
-                            &self.action_tx,
-                        );
-                        ui.add_space(theme::SPACING_SECTION);
+                                render_keyboard_section(
+                                    ui,
+                                    kbd_br,
+                                    &mut self.custom_kbd_br,
+                                    &self.action_tx,
+                                );
+                                ui.add_space(theme::SPACING_SECTION);
 
-                        // Module 5: Live Telemetry Dashboard
-                        render_telemetry_section(ui, self.info.as_ref());
+                                render_telemetry_section(ui, self.info.as_ref());
+                            }
+                            GuiTab::General => {
+                                render_general_tab(
+                                    ui,
+                                    self.mux_mode,
+                                    self.mux_error.as_deref(),
+                                    &self.switches,
+                                    self.display_info.as_ref(),
+                                    &mut self.display_prefs,
+                                    &self.action_tx,
+                                );
+                            }
+                            GuiTab::SysInfo => {
+                                render_sysinfo_tab(
+                                    ui,
+                                    self.detailed_sysinfo.as_ref(),
+                                    &mut self.sysinfo_loading,
+                                    &self.action_tx,
+                                );
+                            }
+                        }
                         ui.add_space(12.0);
                     });
             });

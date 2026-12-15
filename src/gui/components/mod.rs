@@ -2,9 +2,11 @@
 
 pub mod battery;
 pub mod cooling;
+pub mod general;
 pub mod keyboard;
 pub mod profile_cards;
 pub mod status_bar;
+pub mod sysinfo;
 pub mod telemetry;
 
 use eframe::egui::{self, Color32, Margin, Rounding, Stroke, Vec2};
