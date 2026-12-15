@@ -242,6 +242,7 @@ fn render_nav_item(
 ) -> bool {
     let width = ui.available_width().max(120.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, label));
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -264,7 +265,7 @@ fn render_nav_item(
                 egui::pos2(rect.left(), rect.top() + 7.0),
                 egui::pos2(rect.left() + 3.0, rect.bottom() - 7.0),
             );
-            ui.painter().rect_filled(bar, 1.5, theme::ACCENT_CYAN);
+            ui.painter().rect_filled(bar, 1.5_f32, theme::ACCENT_CYAN);
         }
 
         if response.has_focus() {
@@ -282,19 +283,33 @@ fn render_nav_item(
         };
         let icon_tint = if is_active { theme::ACCENT_TEXT } else { fg };
 
-        let content_rect = rect.shrink2(Vec2::new(10.0, 0.0));
-        let mut child = ui.child_ui(
-            content_rect,
-            egui::Layout::left_to_right(egui::Align::Center),
+        // Paint SVG icon and text directly via painter (zero competing child widgets that can steal clicks).
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 10.0 + 7.5, rect.center().y),
+            Vec2::splat(15.0),
         );
-        child.spacing_mut().item_spacing.x = 8.0;
-        icons::render_svg(&mut child, icon_name, icon_svg, Vec2::splat(15.0), icon_tint);
+        let uri = format!("bytes://mechrevo_icon_{icon_name}.svg");
+        egui::Image::from_bytes(uri, icon_svg.as_bytes())
+            .tint(icon_tint)
+            .paint_at(ui, icon_rect);
+
         let text = if is_active {
             RichText::new(label).color(fg).strong().size(13.0)
         } else {
             RichText::new(label).color(fg).size(13.0)
         };
-        child.label(text);
+        let wrap_width = (rect.width() - 40.0).max(20.0);
+        let galley = egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(false),
+            wrap_width,
+            egui::TextStyle::Body,
+        );
+        let text_pos = egui::pos2(
+            rect.left() + 33.0,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, fg);
     }
 
     response.clicked()
@@ -898,5 +913,74 @@ impl eframe::App for MechrevoGuiApp {
                             });
                     });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_render_nav_item_clicks_on_text_area() {
+        let ctx = egui::Context::default();
+        let mut nav_rect = egui::Rect::NOTHING;
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(180.0);
+                let _ = render_nav_item(ui, "Display", "nav_perf", icons::SVG_SPEEDOMETER, false);
+                nav_rect = ui.min_rect();
+                nav_rect.max.x = nav_rect.min.x + 180.0;
+                nav_rect.max.y = nav_rect.min.y + 34.0;
+            });
+        });
+
+        let text_pos = egui::pos2(nav_rect.left() + 45.0, nav_rect.center().y);
+        let mut clicked_on_text = false;
+
+        let press_input = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(text_pos),
+                egui::Event::PointerButton {
+                    pos: text_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(press_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(180.0);
+                clicked_on_text |=
+                    render_nav_item(ui, "Display", "nav_perf", icons::SVG_SPEEDOMETER, false);
+            });
+        });
+
+        let release_input = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(text_pos),
+                egui::Event::PointerButton {
+                    pos: text_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(release_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(180.0);
+                clicked_on_text |=
+                    render_nav_item(ui, "Display", "nav_perf", icons::SVG_SPEEDOMETER, false);
+            });
+        });
+
+        assert!(
+            clicked_on_text,
+            "Clicking directly over the nav label text (pos={text_pos:?}, rect={nav_rect:?}) must trigger navigation"
+        );
     }
 }

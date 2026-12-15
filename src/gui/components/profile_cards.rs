@@ -55,15 +55,18 @@ fn render_profile_card(
             ui.set_width((col_w - 30.0).max(120.0));
             ui.set_min_height(74.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(meta.title)
-                        .color(if is_active {
-                            meta.accent
-                        } else {
-                            theme::TEXT_PRIMARY
-                        })
-                        .strong()
-                        .size(14.0),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(meta.title)
+                            .color(if is_active {
+                                meta.accent
+                            } else {
+                                theme::TEXT_PRIMARY
+                            })
+                            .strong()
+                            .size(14.0),
+                    )
+                    .selectable(false),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_active {
@@ -75,11 +78,14 @@ fn render_profile_card(
                             Some(("prof_chk", icons::SVG_CHECK)),
                         );
                     } else {
-                        ui.label(
-                            RichText::new(meta.shortcut)
-                                .color(theme::TEXT_MUTED)
-                                .monospace()
-                                .size(11.0),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(meta.shortcut)
+                                    .color(theme::TEXT_MUTED)
+                                    .monospace()
+                                    .size(11.0),
+                            )
+                            .selectable(false),
                         );
                     }
                 });
@@ -91,7 +97,8 @@ fn render_profile_card(
                         .color(theme::TEXT_SECONDARY)
                         .size(11.5),
                 )
-                .wrap(true),
+                .wrap(true)
+                .selectable(false),
             );
         });
 

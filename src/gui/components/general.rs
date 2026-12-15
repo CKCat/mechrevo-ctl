@@ -175,15 +175,18 @@ fn render_mux_card(
                             ui.set_width((col_w - 26.0).max(110.0));
                             ui.set_min_height(62.0);
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(*title)
-                                        .color(if is_active {
-                                            theme::ACCENT_TEXT
-                                        } else {
-                                            theme::TEXT_PRIMARY
-                                        })
-                                        .strong()
-                                        .size(13.0),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(*title)
+                                            .color(if is_active {
+                                                theme::ACCENT_TEXT
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            })
+                                            .strong()
+                                            .size(13.0),
+                                    )
+                                    .selectable(false),
                                 );
                                 if is_active {
                                     ui.with_layout(
@@ -207,7 +210,8 @@ fn render_mux_card(
                                         .color(theme::TEXT_SECONDARY)
                                         .size(11.0),
                                 )
-                                .wrap(true),
+                                .wrap(true)
+                                .selectable(false),
                             );
                         });
 
