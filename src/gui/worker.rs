@@ -273,6 +273,18 @@ fn collect_color_state() -> IpcResult {
     }
 }
 
+pub const TELEMETRY_POLL_VISIBLE: Duration = Duration::from_secs(2);
+pub const TELEMETRY_POLL_HIDDEN: Duration = Duration::from_secs(10);
+
+/// Returns the background telemetry polling interval based on whether the GUI window is visible.
+pub fn telemetry_poll_interval(window_visible: bool) -> Duration {
+    if window_visible {
+        TELEMETRY_POLL_VISIBLE
+    } else {
+        TELEMETRY_POLL_HIDDEN
+    }
+}
+
 pub struct WorkerChannels {
     pub action_tx: Sender<IpcAction>,
     pub result_rx: Receiver<IpcResult>,
@@ -286,10 +298,11 @@ pub struct WorkerChannels {
 pub fn spawn_worker(
     ctx: egui::Context,
     tray_handle: Arc<Mutex<Option<TrayServiceHandle>>>,
+    initial_visible: bool,
 ) -> WorkerChannels {
     let (action_tx, action_rx) = channel::<IpcAction>();
     let (result_tx, result_rx) = channel::<IpcResult>();
-    let is_window_visible = Arc::new(AtomicBool::new(true));
+    let is_window_visible = Arc::new(AtomicBool::new(initial_visible));
     let auto_refresh_active = Arc::new(AtomicBool::new(true));
 
     let is_visible_clone = is_window_visible.clone();
@@ -340,8 +353,9 @@ pub fn spawn_worker(
         }
 
         loop {
-            // Wait for next action with a 2-second timeout for periodic sensor telemetry
-            let action_opt = match action_rx.recv_timeout(Duration::from_secs(2)) {
+            let poll_interval = telemetry_poll_interval(is_visible_clone.load(Ordering::Relaxed));
+            // Wait for next action with a dynamic interval (2s visible, 10s hidden in tray)
+            let action_opt = match action_rx.recv_timeout(poll_interval) {
                 Ok(action) => Some(action),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if auto_refresh_clone.load(Ordering::Relaxed) {
@@ -689,5 +703,11 @@ mod tests {
         // Existing non-empty Session 0 list must not be overwritten.
         merge_display_adapters(&mut info, vec!["Should Not Overwrite".to_string()]);
         assert_eq!(info.gpus.len(), 2);
+    }
+
+    #[test]
+    fn test_telemetry_poll_interval_throttles_when_hidden() {
+        assert_eq!(telemetry_poll_interval(true), Duration::from_secs(2));
+        assert_eq!(telemetry_poll_interval(false), Duration::from_secs(10));
     }
 }

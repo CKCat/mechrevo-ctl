@@ -28,6 +28,16 @@ use super::theme;
 use super::tray::{MechrevoTray, TrayCommand, TrayServiceHandle};
 use super::worker::{spawn_worker, IpcAction, IpcResult, WorkerChannels};
 
+const STATUS_MESSAGE_TTL: Duration = Duration::from_secs(5);
+
+fn status_dismiss_repaint_delay(window_visible: bool, elapsed: Duration) -> Option<Duration> {
+    if !window_visible || elapsed >= STATUS_MESSAGE_TTL {
+        None
+    } else {
+        Some(STATUS_MESSAGE_TTL - elapsed)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuiTab {
     Performance,
@@ -94,12 +104,19 @@ impl MechrevoGuiApp {
             result_rx,
             is_window_visible,
             auto_refresh_active,
-        } = spawn_worker(cc.egui_ctx.clone(), shared_tray.clone());
+        } = spawn_worker(
+            cc.egui_ctx.clone(),
+            shared_tray.clone(),
+            !start_minimized,
+        );
 
-        is_window_visible.store(!start_minimized, Ordering::Relaxed);
         let force_quit = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
         let initial_hwnd = super::tray::find_main_window_hwnd(super::MAIN_WINDOW_TITLE);
+        #[cfg(windows)]
+        if start_minimized && initial_hwnd != 0 {
+            super::tray::hide_hwnd_to_tray(initial_hwnd);
+        }
         #[cfg(not(windows))]
         let initial_hwnd = 0_isize;
         let main_hwnd = Arc::new(AtomicIsize::new(initial_hwnd));
@@ -190,9 +207,18 @@ impl MechrevoGuiApp {
     fn set_window_visibility(&mut self, ctx: &egui::Context, visible: bool) {
         self.window_visible = visible;
         self.is_window_visible.store(visible, Ordering::Relaxed);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
         if visible {
+            #[cfg(windows)]
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if self.auto_refresh {
+                let _ = self.action_tx.send(IpcAction::Refresh);
+            }
+        } else {
+            #[cfg(windows)]
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
     }
 
@@ -475,7 +501,12 @@ impl eframe::App for MechrevoGuiApp {
                     {
                         self.window_visible = true;
                         super::tray::bring_hwnd_to_front(self.main_hwnd.load(Ordering::Relaxed));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        if self.auto_refresh {
+                            let _ = self.action_tx.send(IpcAction::Refresh);
+                        }
                     }
                     #[cfg(not(windows))]
                     {
@@ -614,13 +645,13 @@ impl eframe::App for MechrevoGuiApp {
         }
 
         // Zero-CPU Idle Scheduling:
-        // Only schedule repaint if a transient status message needs to be auto-dismissed
+        // Only schedule repaint if a transient status message needs to be auto-dismissed while visible.
         if let Some((_, _, time)) = self.status_message {
             let elapsed = time.elapsed();
-            if elapsed >= Duration::from_secs(5) {
+            if elapsed >= STATUS_MESSAGE_TTL {
                 self.status_message = None;
-            } else {
-                ctx.request_repaint_after(Duration::from_secs(5) - elapsed);
+            } else if let Some(delay) = status_dismiss_repaint_delay(self.window_visible, elapsed) {
+                ctx.request_repaint_after(delay);
             }
         }
 
@@ -981,6 +1012,22 @@ mod tests {
         assert!(
             clicked_on_text,
             "Clicking directly over the nav label text (pos={text_pos:?}, rect={nav_rect:?}) must trigger navigation"
+        );
+    }
+
+    #[test]
+    fn test_status_dismiss_repaint_suppressed_when_hidden() {
+        assert_eq!(
+            status_dismiss_repaint_delay(true, Duration::from_secs(2)),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            status_dismiss_repaint_delay(true, Duration::from_secs(5)),
+            None
+        );
+        assert_eq!(
+            status_dismiss_repaint_delay(false, Duration::from_secs(1)),
+            None
         );
     }
 }

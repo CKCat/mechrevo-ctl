@@ -52,6 +52,26 @@ pub fn decide_win_quit_wake_action(is_visible: bool, is_iconic: bool) -> WinQuit
     }
 }
 
+/// Ordered Win32 `ShowWindow` steps required when hiding the window to the system tray.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinHideStep {
+    Minimize,
+    Hide,
+}
+
+/// Returns the ordered hide sequence (`Minimize` before `Hide`) so Win32 keeps `IsIconic=true`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn win_hide_sequence() -> [WinHideStep; 2] {
+    [WinHideStep::Minimize, WinHideStep::Hide]
+}
+
+/// Returns whether tray actions should wake the egui context for repainting.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn should_request_tray_repaint(window_visible: bool) -> bool {
+    window_visible
+}
+
 #[derive(Clone)]
 pub struct MechrevoTray {
     pub active_profile: String,
@@ -338,6 +358,34 @@ pub fn bring_hwnd_to_front(hwnd_raw: isize) {
 }
 
 #[cfg(windows)]
+/// Minimizes and hides an existing Win32 window handle to the system tray so `eframe`
+/// recognizes `IsIconic() == true` and drops repaints cleanly (0% idle CPU) without
+/// leaving a taskbar button visible.
+pub fn hide_hwnd_to_tray(hwnd_raw: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, ShowWindowAsync, SW_HIDE, SW_MINIMIZE,
+    };
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    // SAFETY: Validated non-null `HWND` via `IsWindow` before issuing async show transitions.
+    unsafe {
+        if IsWindow(hwnd) != 0 {
+            for step in win_hide_sequence() {
+                let cmd = match step {
+                    WinHideStep::Minimize => SW_MINIMIZE,
+                    WinHideStep::Hide => SW_HIDE,
+                };
+                let _ = ShowWindowAsync(hwnd, cmd);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 mod win_tray {
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicIsize, Ordering};
@@ -352,14 +400,14 @@ mod win_tray {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, DispatchMessageW, GetMessageW, IsIconic, IsWindow, IsWindowVisible, MSG,
-        PostMessageW, PostThreadMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+        PostMessageW, PostThreadMessageW, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
         SetForegroundWindow, ShowWindowAsync, TranslateMessage, WM_APP, WM_CLOSE, WM_QUIT,
     };
 
     use super::{
         apply_tray_menu_selection, decide_win_quit_wake_action, decide_win_toggle_visibility,
-        format_tray_tooltip, generate_tray_icon_rgba, map_tray_menu_id, IpcAction, MechrevoTray,
-        TrayCommand, WinQuitWakeAction,
+        format_tray_tooltip, generate_tray_icon_rgba, hide_hwnd_to_tray, map_tray_menu_id,
+        should_request_tray_repaint, IpcAction, MechrevoTray, TrayCommand, WinQuitWakeAction,
     };
     use crate::gui::icons;
 
@@ -726,8 +774,9 @@ mod win_tray {
 
     fn set_viewport_visibility(state: &MechrevoTray, visible: bool) {
         state.is_window_visible.store(visible, Ordering::Relaxed);
-        if let Some(hwnd) = resolve_main_hwnd(&state.main_hwnd) {
-            if visible {
+        let resolved_hwnd = resolve_main_hwnd(&state.main_hwnd);
+        if visible {
+            if let Some(hwnd) = resolved_hwnd {
                 // Directly restore/show the hidden Win32 HWND first because Windows does not
                 // dispatch `WM_PAINT` to `SW_HIDE` windows and eframe skips minimized redraws.
                 // SAFETY: `hwnd` was validated by `resolve_main_hwnd` (`IsWindow` != 0).
@@ -737,14 +786,7 @@ mod win_tray {
                     let _ = BringWindowToTop(hwnd);
                     let _ = SetForegroundWindow(hwnd);
                 }
-            } else {
-                // SAFETY: `hwnd` was validated by `resolve_main_hwnd` (`IsWindow` != 0).
-                unsafe {
-                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
-                }
             }
-        }
-        if visible {
             state
                 .ctx
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -752,12 +794,19 @@ mod win_tray {
                 .ctx
                 .send_viewport_cmd(egui::ViewportCommand::Visible(true));
             state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            state.ctx.request_repaint();
+        } else if let Some(hwnd) = resolved_hwnd {
+            // Minimize before hiding via Win32 directly; do NOT queue hide ViewportCommands or
+            // request_repaint() so eframe drops pending redraws immediately (0% idle CPU).
+            hide_hwnd_to_tray(hwnd as isize);
         } else {
+            state
+                .ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             state
                 .ctx
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        state.ctx.request_repaint();
     }
 
     fn handle_tray_command(
@@ -771,21 +820,27 @@ mod win_tray {
                 let profile_changed = apply_tray_menu_selection(state, &cmd);
                 sync_tray_ui(tray_icon, items, state, profile_changed);
                 let _ = state.action_tx.send(IpcAction::SetProfile(profile.clone()));
-                state.ctx.request_repaint();
+                if should_request_tray_repaint(state.is_window_visible.load(Ordering::Relaxed)) {
+                    state.ctx.request_repaint();
+                }
                 false
             }
             TrayCommand::SetFanBoost(enable) => {
                 apply_tray_menu_selection(state, &cmd);
                 sync_tray_ui(tray_icon, items, state, false);
                 let _ = state.action_tx.send(IpcAction::SetFanBoost(enable));
-                state.ctx.request_repaint();
+                if should_request_tray_repaint(state.is_window_visible.load(Ordering::Relaxed)) {
+                    state.ctx.request_repaint();
+                }
                 false
             }
             TrayCommand::SetBattery(threshold) => {
                 apply_tray_menu_selection(state, &cmd);
                 sync_tray_ui(tray_icon, items, state, false);
                 let _ = state.action_tx.send(IpcAction::SetBattery(threshold));
-                state.ctx.request_repaint();
+                if should_request_tray_repaint(state.is_window_visible.load(Ordering::Relaxed)) {
+                    state.ctx.request_repaint();
+                }
                 false
             }
             TrayCommand::ToggleWindow => {
@@ -1191,6 +1246,17 @@ mod tests {
             find_main_window_hwnd("__mechrevo_nonexistent_window_title__"),
             0
         );
+    }
+
+    #[test]
+    fn test_should_request_tray_repaint_only_when_visible() {
+        assert!(should_request_tray_repaint(true));
+        assert!(!should_request_tray_repaint(false));
+    }
+
+    #[test]
+    fn test_win_hide_sequence_minimizes_before_hiding() {
+        assert_eq!(win_hide_sequence(), [WinHideStep::Minimize, WinHideStep::Hide]);
     }
 }
 
