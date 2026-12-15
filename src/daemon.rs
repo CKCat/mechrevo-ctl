@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::linux::LinuxSysfsBackend;
-use crate::backend::HardwareBackend;
+use crate::backend::{HardwareBackend, HardwareSwitch, MuxMode};
 use crate::hal::SysfsContext;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/mechrevo-ctl.sock";
@@ -21,6 +21,11 @@ pub enum IpcRequest {
     ReloadProfile,
     Status,
     GetInfo,
+    GetMux,
+    SetMux { mode: MuxMode },
+    GetSwitches,
+    SetSwitch { switch: HardwareSwitch, enable: bool },
+    GetDetailedSysInfo,
 }
 
 pub const DEFAULT_STATE_FILE_PATH: &str = "/var/lib/mechrevo/state.json";
@@ -385,6 +390,102 @@ impl MechrevoDaemon {
                     },
                 }
             }
+            Ok(IpcRequest::GetMux) => match self.backend.get_mux_mode() {
+                Ok(mode) => match serde_json::to_string(&mode) {
+                    Ok(json_str) => IpcResponse {
+                        success: true,
+                        message: Some(json_str),
+                        error: None,
+                    },
+                    Err(e) => IpcResponse {
+                        success: false,
+                        message: None,
+                        error: Some(format!("Failed to serialize MUX mode: {e}")),
+                    },
+                },
+                Err(e) => IpcResponse {
+                    success: false,
+                    message: None,
+                    error: Some(e.to_string()),
+                },
+            },
+            Ok(IpcRequest::SetMux { mode }) => match self.backend.set_mux_mode(mode) {
+                Ok(()) => IpcResponse {
+                    success: true,
+                    message: Some(format!(
+                        "MUX mode set to {} (需重启电脑生效)",
+                        mode
+                    )),
+                    error: None,
+                },
+                Err(e) => IpcResponse {
+                    success: false,
+                    message: None,
+                    error: Some(e.to_string()),
+                },
+            },
+            Ok(IpcRequest::GetSwitches) => {
+                let switches = self.backend.get_switches();
+                match serde_json::to_string(&switches) {
+                    Ok(json_str) => IpcResponse {
+                        success: true,
+                        message: Some(json_str),
+                        error: None,
+                    },
+                    Err(e) => IpcResponse {
+                        success: false,
+                        message: None,
+                        error: Some(format!("Failed to serialize switches state: {e}")),
+                    },
+                }
+            }
+            Ok(IpcRequest::SetSwitch { switch, enable }) => {
+                if switch.is_session_local() {
+                    IpcResponse {
+                        success: false,
+                        message: None,
+                        error: Some(format!(
+                            "Switch '{}' operates in the user desktop session and must be called locally",
+                            switch
+                        )),
+                    }
+                } else {
+                    match self.backend.set_switch(switch, enable) {
+                        Ok(()) => {
+                            let state = if enable { "on" } else { "off" };
+                            IpcResponse {
+                                success: true,
+                                message: Some(format!("Switch {} set to {}", switch, state)),
+                                error: None,
+                            }
+                        }
+                        Err(e) => IpcResponse {
+                            success: false,
+                            message: None,
+                            error: Some(e.to_string()),
+                        },
+                    }
+                }
+            }
+            Ok(IpcRequest::GetDetailedSysInfo) => match self.backend.get_detailed_sysinfo() {
+                Ok(info) => match serde_json::to_string(&info) {
+                    Ok(json_str) => IpcResponse {
+                        success: true,
+                        message: Some(json_str),
+                        error: None,
+                    },
+                    Err(e) => IpcResponse {
+                        success: false,
+                        message: None,
+                        error: Some(format!("Failed to serialize detailed sysinfo: {e}")),
+                    },
+                },
+                Err(e) => IpcResponse {
+                    success: false,
+                    message: None,
+                    error: Some(e.to_string()),
+                },
+            },
 
             Err(e) => IpcResponse {
                 success: false,
@@ -824,6 +925,31 @@ mod tests {
         daemon.evaluate_ac_state();
 
         assert_eq!(std::fs::read_to_string(&thresh_node).unwrap().trim(), "80");
+    }
+
+    #[test]
+    fn test_daemon_phase2_ipc_requests_unsupported_on_linux_and_reject_session_local() {
+        let dir = tempdir().unwrap();
+        let ctx = SysfsContext::with_root(dir.path());
+        let mut daemon = MechrevoDaemon::new(ctx, None);
+
+        let mux_res: IpcResponse =
+            serde_json::from_str(&daemon.handle_ipc_request(r#"{"action":"get_mux"}"#)).unwrap();
+        assert!(!mux_res.success);
+
+        let sw_get: IpcResponse =
+            serde_json::from_str(&daemon.handle_ipc_request(r#"{"action":"get_switches"}"#))
+                .unwrap();
+        assert!(sw_get.success);
+
+        let numlock_res: IpcResponse = serde_json::from_str(
+            &daemon.handle_ipc_request(
+                r#"{"action":"set_switch","switch":"num_lock","enable":true}"#,
+            ),
+        )
+        .unwrap();
+        assert!(!numlock_res.success);
+        assert!(numlock_res.error.unwrap_or_default().contains("user desktop session"));
     }
 }
 

@@ -1,12 +1,14 @@
 //! Windows hardware backend powered by `UWACPIDriver.sys` (`\\.\ACPIDriver`) and native Win32 APIs.
 
+pub mod devices;
 pub mod ec_transport;
 pub mod power;
+pub mod uefi;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::backend::HardwareBackend;
+use crate::backend::{HardwareBackend, HardwareSwitch, HardwareSwitchesState, MuxMode};
 use crate::config::get_profile_by_name;
 use crate::core::battery::{MAX_THRESHOLD, MIN_THRESHOLD};
 use crate::core::platform::ProfileApplyResult;
@@ -14,18 +16,25 @@ use crate::daemon::SystemInfoReport;
 use crate::error::{MechrevoError, Result};
 use crate::probe::{
     BatteryHealthMode, EcDecodedStatus, EcPerformanceMode, SmapcTable, EC_ADDR_BAT_LIMIT_DOWN,
-    EC_ADDR_BAT_LIMIT_UP, EC_ADDR_BAT_RSOC, EC_ADDR_CPU_FAN_RPM_HI, EC_ADDR_CPU_FAN_RPM_LO,
-    EC_ADDR_FAN_CTRL, EC_ADDR_FAN_L_DUTY, EC_ADDR_FAN_R_DUTY, EC_ADDR_GPU_FAN_RPM_HI,
-    EC_ADDR_GPU_FAN_RPM_LO, EC_ADDR_OEM_BYTE3, EC_ADDR_OEM_BYTE4, EC_ADDR_OEM_BYTE9,
-    EC_ADDR_SINGLE_KBL,
+    EC_ADDR_BAT_LIMIT_UP, EC_ADDR_BAT_RSOC, EC_ADDR_BIOS_OEM_BYTE, EC_ADDR_CPU_FAN_RPM_HI,
+    EC_ADDR_CPU_FAN_RPM_LO, EC_ADDR_ESHUTTER, EC_ADDR_FAN_CTRL, EC_ADDR_FAN_L_DUTY,
+    EC_ADDR_FAN_R_DUTY, EC_ADDR_GPU_FAN_RPM_HI, EC_ADDR_GPU_FAN_RPM_LO, EC_ADDR_OEM_BYTE3,
+    EC_ADDR_OEM_BYTE4, EC_ADDR_OEM_BYTE9, EC_ADDR_SINGLE_KBL, EC_ADDR_STATUS_BYTE,
+    EC_ADDR_TRIGGER_BYTE,
 };
 
+use devices::{UnavailableWinDeviceOps, WinDeviceOps};
 use ec_transport::EcTransport;
 use power::WinPlatformOps;
+use uefi::{NvramStore, UefiMuxController, UnavailableNvramStore};
+#[cfg(windows)]
+use devices::LiveWinDeviceOps;
 #[cfg(windows)]
 use ec_transport::UwAcpiTransport;
 #[cfg(windows)]
 use power::LiveWinPlatformOps;
+#[cfg(windows)]
+use uefi::LiveNvramStore;
 
 const STATUS_EC_ADDRS: &[u16] = &[
     EC_ADDR_FAN_CTRL,
@@ -46,19 +55,49 @@ const STATUS_EC_ADDRS: &[u16] = &[
 pub struct WindowsBackend<T: EcTransport, P: WinPlatformOps> {
     ec: T,
     platform: P,
+    nvram: Box<dyn NvramStore>,
+    devices: Box<dyn WinDeviceOps>,
 }
 
 #[cfg(windows)]
 impl WindowsBackend<UwAcpiTransport, LiveWinPlatformOps> {
     pub fn open() -> Result<Self> {
         let ec = UwAcpiTransport::open()?;
-        Ok(Self::new(ec, LiveWinPlatformOps))
+        Ok(Self::with_controllers(
+            ec,
+            LiveWinPlatformOps,
+            Box::new(LiveNvramStore),
+            Box::new(LiveWinDeviceOps),
+        ))
     }
 }
 
 impl<T: EcTransport, P: WinPlatformOps> WindowsBackend<T, P> {
     pub fn new(ec: T, platform: P) -> Self {
-        Self { ec, platform }
+        Self::with_controllers(
+            ec,
+            platform,
+            Box::new(UnavailableNvramStore),
+            Box::new(UnavailableWinDeviceOps),
+        )
+    }
+
+    pub fn with_controllers(
+        ec: T,
+        platform: P,
+        nvram: Box<dyn NvramStore>,
+        devices: Box<dyn WinDeviceOps>,
+    ) -> Self {
+        Self {
+            ec,
+            platform,
+            nvram,
+            devices,
+        }
+    }
+
+    fn mux_controller(&self) -> UefiMuxController<&dyn NvramStore> {
+        UefiMuxController::with_default_backup(self.nvram.as_ref())
     }
 
     /// Maps a 0..=100% keyboard brightness to EC SingleZone level 0..=4.
@@ -413,6 +452,113 @@ impl<T: EcTransport, P: WinPlatformOps> HardwareBackend for WindowsBackend<T, P>
             ac_online,
         }
     }
+
+    fn get_mux_mode(&self) -> Result<MuxMode> {
+        self.mux_controller().get_mux_mode()
+    }
+
+    fn set_mux_mode(&self, mode: MuxMode) -> Result<()> {
+        self.mux_controller().set_mux_mode(mode)
+    }
+
+    fn get_switches(&self) -> HardwareSwitchesState {
+        let win_lock = self
+            .ec
+            .read_ec(EC_ADDR_STATUS_BYTE)
+            .ok()
+            .map(|r| (r & 0x01) != 0);
+        let fn_lock = self
+            .ec
+            .read_ec(EC_ADDR_BIOS_OEM_BYTE)
+            .ok()
+            .map(|r| (r & 0x10) != 0);
+        let usb_charger = self
+            .ec
+            .read_ec(EC_ADDR_TRIGGER_BYTE)
+            .ok()
+            .map(|r| (r & 0x10) != 0);
+        let ac_recovery = self
+            .ec
+            .read_ec(EC_ADDR_OEM_BYTE9)
+            .ok()
+            .map(|r| (r & 0x08) != 0);
+        let touchpad = self
+            .ec
+            .read_ec(EC_ADDR_OEM_BYTE4)
+            .ok()
+            .map(|r| (r & 0x40) == 0);
+        let camera = self
+            .ec
+            .read_ec(EC_ADDR_ESHUTTER)
+            .ok()
+            .map(|r| (r & 0x08) == 0);
+
+        HardwareSwitchesState {
+            win_lock,
+            fn_lock,
+            num_lock: devices::get_num_lock_state(),
+            usb_charger,
+            ac_recovery,
+            touchpad,
+            camera,
+            wifi: self.devices.get_wifi_enabled(),
+            bluetooth: self.devices.get_bluetooth_enabled(),
+        }
+    }
+
+    fn set_switch(&self, switch: HardwareSwitch, enable: bool) -> Result<()> {
+        match switch {
+            HardwareSwitch::WinLock => {
+                let current = (self.ec.read_ec(EC_ADDR_STATUS_BYTE)? & 0x01) != 0;
+                if current != enable {
+                    let r767 = self.ec.read_ec(EC_ADDR_TRIGGER_BYTE)?;
+                    self.ec
+                        .write_ec(EC_ADDR_TRIGGER_BYTE, (r767 & 0xFE) | 0x01)?;
+                }
+                Ok(())
+            }
+            HardwareSwitch::FnLock => {
+                let r74e = self.ec.read_ec(EC_ADDR_BIOS_OEM_BYTE)?;
+                let next = if enable { r74e | 0x10 } else { r74e & !0x10 };
+                self.ec.write_ec(EC_ADDR_BIOS_OEM_BYTE, next)?;
+                // Best-effort sync to UEFI UniWillVariable FnKeyStatus; do not fail EC toggle if unprivileged.
+                if let Err(e) = self.mux_controller().sync_fn_key_status(enable) {
+                    tracing::debug!("Skipping UEFI FnKeyStatus sync: {}", e);
+                }
+                Ok(())
+            }
+            HardwareSwitch::NumLock => devices::set_num_lock_state(enable),
+            HardwareSwitch::UsbCharger => {
+                let r767 = self.ec.read_ec(EC_ADDR_TRIGGER_BYTE)?;
+                let next = if enable { r767 | 0x10 } else { r767 & !0x10 };
+                self.ec.write_ec(EC_ADDR_TRIGGER_BYTE, next)
+            }
+            HardwareSwitch::AcRecovery => {
+                let r726 = self.ec.read_ec(EC_ADDR_OEM_BYTE9)?;
+                let next = if enable { r726 | 0x08 } else { r726 & !0x08 };
+                self.ec.write_ec(EC_ADDR_OEM_BYTE9, next)
+            }
+            HardwareSwitch::Touchpad => {
+                let r7a6 = self.ec.read_ec(EC_ADDR_OEM_BYTE4)?;
+                // EC bit 6 = 0 means enabled, 1 means disabled; preserve bits[5:4] battery health.
+                let next = if enable { r7a6 & !0x40 } else { r7a6 | 0x40 };
+                self.ec.write_ec(EC_ADDR_OEM_BYTE4, next)
+            }
+            HardwareSwitch::Camera => {
+                let r727 = self.ec.read_ec(EC_ADDR_ESHUTTER)?;
+                // Preserve bits [7:5] and [2:0]; trigger bits [4:3] per Uniwill E-Shutter protocol (0x18=ON, 0x10=OFF).
+                let bits = if enable { 0x18u8 } else { 0x10u8 };
+                self.ec
+                    .write_ec(EC_ADDR_ESHUTTER, (r727 & 0xE7) | bits)?;
+                if let Err(e) = self.devices.sync_camera_pnp(enable) {
+                    tracing::warn!("Camera PnP sync after EC E-Shutter failed: {}", e);
+                }
+                Ok(())
+            }
+            HardwareSwitch::Wifi => self.devices.set_wifi_enabled(enable),
+            HardwareSwitch::Bluetooth => self.devices.set_bluetooth_enabled(enable),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -694,5 +840,121 @@ mod tests {
         assert_eq!(info.fan_boost, Some(true));
         assert_eq!(info.battery_threshold, Some(80));
         assert_eq!(info.keyboard_brightness, Some(50));
+    }
+
+    struct MockWinDeviceOps {
+        wifi: Mutex<bool>,
+        bt: Mutex<bool>,
+        cam_pnp_calls: Mutex<Vec<bool>>,
+    }
+
+    impl Default for MockWinDeviceOps {
+        fn default() -> Self {
+            Self {
+                wifi: Mutex::new(true),
+                bt: Mutex::new(true),
+                cam_pnp_calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl WinDeviceOps for MockWinDeviceOps {
+        fn get_wifi_enabled(&self) -> Option<bool> {
+            Some(*self.wifi.lock().unwrap())
+        }
+
+        fn set_wifi_enabled(&self, enable: bool) -> Result<()> {
+            *self.wifi.lock().unwrap() = enable;
+            Ok(())
+        }
+
+        fn get_bluetooth_enabled(&self) -> Option<bool> {
+            Some(*self.bt.lock().unwrap())
+        }
+
+        fn set_bluetooth_enabled(&self, enable: bool) -> Result<()> {
+            *self.bt.lock().unwrap() = enable;
+            Ok(())
+        }
+
+        fn sync_camera_pnp(&self, enable: bool) -> Result<()> {
+            self.cam_pnp_calls.lock().unwrap().push(enable);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_windows_ec_fast_switches_and_device_toggles() {
+        let ec = MockEcTransport::with_gm6iq0c_snapshot();
+        // Seed initial state:
+        // 0x0768 = 0x00 (WinLock off), 0x074E = 0x00 (FnLock off), 0x0767 = 0x00 (USB charger off)
+        // 0x0726 = 0x00 (AC recovery off), 0x07A6 = 0x28 (Workstation battery + Touchpad ON), 0x0727 = 0x20 (Camera ON)
+        ec.write_ec(EC_ADDR_STATUS_BYTE, 0x00).unwrap();
+        ec.write_ec(EC_ADDR_BIOS_OEM_BYTE, 0x00).unwrap();
+        ec.write_ec(EC_ADDR_TRIGGER_BYTE, 0x00).unwrap();
+        ec.write_ec(EC_ADDR_OEM_BYTE9, 0x00).unwrap();
+        ec.write_ec(EC_ADDR_ESHUTTER, 0x20).unwrap();
+
+        let backend = WindowsBackend::with_controllers(
+            ec,
+            MockWinPlatformOps::default(),
+            Box::new(UnavailableNvramStore),
+            Box::new(MockWinDeviceOps::default()),
+        );
+
+        let initial = backend.get_switches();
+        assert_eq!(initial.win_lock, Some(false));
+        assert_eq!(initial.fn_lock, Some(false));
+        assert_eq!(initial.usb_charger, Some(false));
+        assert_eq!(initial.ac_recovery, Some(false));
+        assert_eq!(initial.touchpad, Some(true));
+        assert_eq!(initial.camera, Some(true));
+        assert_eq!(initial.wifi, Some(true));
+        assert_eq!(initial.bluetooth, Some(true));
+
+        // 1. WinLock pulse trigger
+        backend.set_switch(HardwareSwitch::WinLock, true).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_TRIGGER_BYTE) & 0x01, 0x01);
+
+        // 2. USB Charger (0x0767 bit 4) preserves trigger bit 0
+        backend.set_switch(HardwareSwitch::UsbCharger, true).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_TRIGGER_BYTE), 0x11);
+        backend.set_switch(HardwareSwitch::UsbCharger, false).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_TRIGGER_BYTE), 0x01);
+
+        // 3. FnLock (0x074E bit 4)
+        backend.set_switch(HardwareSwitch::FnLock, true).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_BIOS_OEM_BYTE), 0x10);
+        assert_eq!(backend.get_switches().fn_lock, Some(true));
+        backend.set_switch(HardwareSwitch::FnLock, false).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_BIOS_OEM_BYTE), 0x00);
+
+        // 4. AC Recovery (0x0726 bit 3) preserves custom bit 7
+        backend.ec.write_ec(EC_ADDR_OEM_BYTE9, 0x80).unwrap();
+        backend.set_switch(HardwareSwitch::AcRecovery, true).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_OEM_BYTE9), 0x88);
+        assert_eq!(backend.get_switches().ac_recovery, Some(true));
+        backend.set_switch(HardwareSwitch::AcRecovery, false).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_OEM_BYTE9), 0x80);
+
+        // 5. Touchpad (0x07A6 bit 6) preserves battery health bits [5:4]
+        backend.set_switch(HardwareSwitch::Touchpad, false).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_OEM_BYTE4), 0x68);
+        assert_eq!(backend.get_switches().touchpad, Some(false));
+        backend.set_switch(HardwareSwitch::Touchpad, true).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_OEM_BYTE4), 0x28);
+
+        // 6. Camera E-Shutter (0x0727 bits [4:3] preserving bit 5)
+        backend.set_switch(HardwareSwitch::Camera, false).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_ESHUTTER), 0x30);
+        backend.set_switch(HardwareSwitch::Camera, true).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_ESHUTTER), 0x38);
+
+        // 7. WiFi / Bluetooth mock device toggles
+        backend.set_switch(HardwareSwitch::Wifi, false).unwrap();
+        backend.set_switch(HardwareSwitch::Bluetooth, false).unwrap();
+        let updated = backend.get_switches();
+        assert_eq!(updated.wifi, Some(false));
+        assert_eq!(updated.bluetooth, Some(false));
     }
 }
