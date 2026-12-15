@@ -1,13 +1,11 @@
 //! 0-CLS fixed height bottom status & shortcut bar component.
 
-use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 
 use crate::gui::icons;
 use crate::gui::theme;
-use crate::gui::worker::IpcAction;
 
 /// Formats raw IPC result messages into human-friendly Chinese titles and guidance.
 pub fn format_status_message(raw: &str, is_err: bool) -> (String, Option<String>) {
@@ -142,10 +140,6 @@ pub fn format_status_message(raw: &str, is_err: bool) -> (String, Option<String>
 pub fn render_status_bar(
     ctx: &egui::Context,
     status_message: &mut Option<(String, bool, Instant)>,
-    _chassis: &str,
-    minimize_to_tray: &mut bool,
-    autostart: &mut bool,
-    action_tx: &Sender<IpcAction>,
 ) {
     let (has_status, is_err) = match status_message {
         Some((_, err, _)) => (true, *err),
@@ -154,9 +148,9 @@ pub fn render_status_bar(
 
     let bottom_bg = if has_status {
         if is_err {
-            Color32::from_rgb(46, 20, 24)
+            Color32::from_rgb(42, 18, 24)
         } else {
-            Color32::from_rgb(14, 34, 44)
+            Color32::from_rgb(16, 34, 36)
         }
     } else {
         theme::BG_PANEL
@@ -164,7 +158,7 @@ pub fn render_status_bar(
 
     let bottom_stroke = if has_status {
         if is_err {
-            Stroke::new(1.0_f32, theme::ACCENT_RED)
+            Stroke::new(1.0_f32, theme::DANGER_FILL)
         } else {
             Stroke::new(1.0_f32, theme::ACCENT_CYAN)
         }
@@ -177,78 +171,61 @@ pub fn render_status_bar(
             egui::Frame::none()
                 .fill(bottom_bg)
                 .stroke(bottom_stroke)
-                .inner_margin(Margin::symmetric(16.0, 7.0)),
+                .inner_margin(Margin::symmetric(16.0, 5.0)),
         )
         .show(ctx, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // 1. Right-anchored permanent controls rendered first so they never overlap left messages.
-                ui.checkbox(minimize_to_tray, "关闭最小化到托盘")
-                    .on_hover_text("点击关闭窗口按钮时最小化到系统托盘，而非退出程序");
-                ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(22.0);
+                if let Some((ref msg, is_err, _)) = status_message {
+                    let (title, detail) = format_status_message(msg, *is_err);
+                    let (badge_bg, badge_fg, icon_name, icon_svg, title_color) = if *is_err {
+                        (
+                            theme::DANGER_FILL,
+                            Color32::WHITE,
+                            "alert_triangle",
+                            icons::SVG_ALERT_TRIANGLE,
+                            theme::ACCENT_RED,
+                        )
+                    } else {
+                        (
+                            theme::ACCENT_CYAN,
+                            theme::TEXT_ON_ACCENT,
+                            "check",
+                            icons::SVG_CHECK,
+                            theme::TEXT_PRIMARY,
+                        )
+                    };
 
-                let autostart_resp = ui.checkbox(autostart, "开机静默自启");
-                if autostart_resp.changed() {
-                    let _ = action_tx.send(IpcAction::SetAutostart(*autostart));
-                }
-                autostart_resp.on_hover_text("开机登录桌面后自动静默启动并常驻系统托盘");
+                    let badge_text = if *is_err { "执行失败" } else { "已应用" };
+                    icons::render_badge(
+                        ui,
+                        badge_text,
+                        badge_bg,
+                        badge_fg,
+                        Some((icon_name, icon_svg)),
+                    );
 
-                ui.separator();
+                    let summary = match detail {
+                        Some(ref det) => format!("{title} · {det}"),
+                        None => title.clone(),
+                    };
 
-                // 2. Left status / shortcut zone strictly bounded to remaining available width.
-                let left_w = (ui.available_width() - 4.0).max(80.0);
-                let zone_h = ui.available_height().max(22.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, zone_h),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let close_btn = icons::render_icon_button(
+                            ui,
+                            RichText::new("关闭")
+                                .color(theme::TEXT_SECONDARY)
+                                .size(10.5),
+                            "close",
+                            icons::SVG_CLOSE,
+                            Vec2::splat(10.0),
+                            theme::TEXT_SECONDARY,
+                            true,
+                        );
+                        let close_clicked = close_btn.clicked();
 
-                        if let Some((ref msg, is_err, _)) = status_message {
-                            let (title, detail) = format_status_message(msg, *is_err);
-                            let (badge_bg, icon_name, icon_svg, title_color) = if *is_err {
-                                (
-                                    Color32::from_rgb(185, 28, 28),
-                                    "alert_triangle",
-                                    icons::SVG_ALERT_TRIANGLE,
-                                    Color32::from_rgb(254, 202, 202),
-                                )
-                            } else {
-                                (
-                                    Color32::from_rgb(8, 145, 178),
-                                    "check",
-                                    icons::SVG_CHECK,
-                                    Color32::WHITE,
-                                )
-                            };
-
-                            let badge_text = if *is_err { "执行失败" } else { "生效成功" };
-                            icons::render_badge(
-                                ui,
-                                badge_text,
-                                badge_bg,
-                                Color32::WHITE,
-                                Some((icon_name, icon_svg)),
-                            );
-                            ui.add_space(4.0);
-
-                            let close_btn = icons::render_icon_button(
-                                ui,
-                                RichText::new("关闭")
-                                    .color(Color32::from_rgb(203, 213, 225))
-                                    .size(10.5),
-                                "close",
-                                icons::SVG_CLOSE,
-                                Vec2::splat(10.0),
-                                Color32::from_rgb(203, 213, 225),
-                                true,
-                            );
-                            let close_clicked = close_btn.clicked();
-
-                            ui.add_space(4.0);
-                            let summary = match detail {
-                                Some(ref det) => format!("{title} • {det}"),
-                                None => title.clone(),
-                            };
+                        ui.add_space(6.0);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&summary)
@@ -258,24 +235,24 @@ pub fn render_status_bar(
                                 .truncate(true),
                             )
                             .on_hover_text(&summary);
+                        });
 
-                            if close_clicked {
-                                *status_message = None;
-                            }
-                        } else {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "快捷键: [1] 狂暴  [2] 平衡  [3] 办公  [B] 强冷  [R/F5] 刷新  [Ctrl+Q] 退出",
-                                    )
-                                    .color(theme::TEXT_SECONDARY)
-                                    .size(11.5),
-                                )
-                                .truncate(true),
-                            );
+                        if close_clicked {
+                            *status_message = None;
                         }
-                    },
-                );
+                    });
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "快捷键: [1] 狂暴 · [2] 平衡 · [3] 办公 · [B] 强冷 · [F5] 刷新 · [Ctrl+Q] 退出",
+                            )
+                            .color(theme::TEXT_MUTED)
+                            .size(11.0),
+                        )
+                        .truncate(true),
+                    );
+                }
             });
         });
 }

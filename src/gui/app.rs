@@ -18,10 +18,10 @@ use super::components::display_color::render_display_color_tab;
 use super::components::general::render_general_tab;
 use super::components::keyboard::render_keyboard_section;
 use super::components::profile_cards::render_profile_section;
-use super::components::render_pill_button;
 use super::components::status_bar::render_status_bar;
 use super::components::sysinfo::render_sysinfo_tab;
-use super::components::telemetry::render_telemetry_section;
+use super::components::telemetry::{classify_cpu_temp, classify_gpu_temp, render_telemetry_section};
+use super::components::render_secondary_button;
 use super::fonts::setup_custom_fonts;
 use super::icons;
 use super::theme;
@@ -207,6 +207,220 @@ impl MechrevoGuiApp {
 
     fn has_tray(&self) -> bool {
         self.tray_handle.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    fn switch_tab(&mut self, tab: GuiTab) {
+        self.active_tab = tab;
+        match tab {
+            GuiTab::Performance => {}
+            GuiTab::General => {
+                if !self.phase2_loaded_once {
+                    let _ = self.action_tx.send(IpcAction::FetchPhase2State);
+                }
+            }
+            GuiTab::DisplayColor => {
+                if !self.color_loaded_once {
+                    let _ = self.action_tx.send(IpcAction::FetchColorState);
+                }
+            }
+            GuiTab::SysInfo => {
+                if self.detailed_sysinfo.is_none() && !self.sysinfo_loading {
+                    self.sysinfo_loading = true;
+                    let _ = self.action_tx.send(IpcAction::FetchDetailedSysInfo);
+                }
+            }
+        }
+    }
+}
+
+fn render_nav_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon_name: &'static str,
+    icon_svg: &'static str,
+    is_active: bool,
+) -> bool {
+    let width = ui.available_width().max(120.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let bg = if is_active {
+            Color32::from_rgb(24, 38, 42)
+        } else if response.hovered() {
+            theme::BTN_HOVERED_BG
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter()
+                .rect_filled(rect, theme::ROUNDING_CONTROL, bg);
+        }
+
+        if is_active {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.top() + 7.0),
+                egui::pos2(rect.left() + 3.0, rect.bottom() - 7.0),
+            );
+            ui.painter().rect_filled(bar, 1.5, theme::ACCENT_CYAN);
+        }
+
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                theme::ROUNDING_CONTROL,
+                Stroke::new(1.5_f32, theme::ACCENT_TEXT),
+            );
+        }
+
+        let fg = if is_active || response.hovered() {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        let icon_tint = if is_active { theme::ACCENT_TEXT } else { fg };
+
+        let content_rect = rect.shrink2(Vec2::new(10.0, 0.0));
+        let mut child = ui.child_ui(
+            content_rect,
+            egui::Layout::left_to_right(egui::Align::Center),
+        );
+        child.spacing_mut().item_spacing.x = 8.0;
+        icons::render_svg(&mut child, icon_name, icon_svg, Vec2::splat(15.0), icon_tint);
+        let text = if is_active {
+            RichText::new(label).color(fg).strong().size(13.0)
+        } else {
+            RichText::new(label).color(fg).size(13.0)
+        };
+        child.label(text);
+    }
+
+    response.clicked()
+}
+
+fn render_sidebar_summary(ui: &mut egui::Ui, info_opt: Option<&SystemInfoReport>) {
+    egui::Frame::none()
+        .fill(theme::BG_CARD_SUBTLE)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .rounding(theme::ROUNDING_CARD)
+        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let Some(info) = info_opt else {
+                ui.label(
+                    RichText::new("正在读取硬件状态...")
+                        .color(theme::TEXT_MUTED)
+                        .size(11.0),
+                );
+                return;
+            };
+
+            let bat_pct = info.battery_percent.unwrap_or(100);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot_color, pwr_text) = if info.ac_online {
+                    (theme::ACCENT_GREEN, format!("AC 供电 · {bat_pct}%"))
+                } else {
+                    (theme::ACCENT_ORANGE, format!("电池供电 · {bat_pct}%"))
+                };
+                icons::render_status_dot(ui, dot_color, 3.0);
+                ui.label(RichText::new(pwr_text).color(theme::TEXT_PRIMARY).size(11.0));
+            });
+
+            ui.add_space(4.0);
+            let (_, cpu_color) = classify_cpu_temp(info.cpu_temp_c);
+            let cpu_temp = info
+                .cpu_temp_c
+                .map(|t| format!("{t}°C"))
+                .unwrap_or_else(|| "--°C".to_string());
+            let cpu_pl = info
+                .cpu_pl1_w
+                .map(|w| format!("{w:.0}W"))
+                .unwrap_or_else(|| "--W".to_string());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("CPU").color(theme::TEXT_MUTED).size(10.5));
+                ui.label(
+                    RichText::new(cpu_temp)
+                        .color(cpu_color)
+                        .monospace()
+                        .strong()
+                        .size(11.0),
+                );
+                ui.label(
+                    RichText::new(format!("· {cpu_pl}"))
+                        .color(theme::TEXT_SECONDARY)
+                        .monospace()
+                        .size(10.5),
+                );
+            });
+
+            let gpu_line = if info.gpu_d3cold {
+                ("休眠 0W".to_string(), theme::ACCENT_GREEN)
+            } else {
+                let (_, gpu_color) = classify_gpu_temp(info.gpu_temp_c);
+                let g_t = info
+                    .gpu_temp_c
+                    .map(|t| format!("{t}°C"))
+                    .unwrap_or_else(|| "--°C".to_string());
+                let g_w = info
+                    .gpu_power_w
+                    .filter(|w| *w > 0.0)
+                    .map(|w| format!(" · {w:.0}W"))
+                    .unwrap_or_default();
+                (format!("{g_t}{g_w}"), gpu_color)
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("GPU").color(theme::TEXT_MUTED).size(10.5));
+                ui.label(
+                    RichText::new(gpu_line.0)
+                        .color(gpu_line.1)
+                        .monospace()
+                        .size(11.0),
+                );
+            });
+
+            let fan_txt = match (info.fan1_rpm, info.fan2_rpm) {
+                (Some(f1), Some(f2)) => format!("{f1} / {f2}"),
+                (Some(f1), None) => format!("{f1} RPM"),
+                (None, Some(f2)) => format!("{f2} RPM"),
+                _ if info.fan_boost == Some(true) => "100% 强冷".to_string(),
+                _ => "自动调速".to_string(),
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("风扇").color(theme::TEXT_MUTED).size(10.5));
+                ui.label(
+                    RichText::new(fan_txt)
+                        .color(theme::TEXT_SECONDARY)
+                        .monospace()
+                        .size(10.5),
+                );
+            });
+        });
+}
+
+fn page_header_meta(tab: GuiTab) -> (&'static str, &'static str) {
+    match tab {
+        GuiTab::Performance => (
+            "性能与散热",
+            "管理性能释放策略、实时温控仪表与散热供电设置",
+        ),
+        GuiTab::General => (
+            "设备与显示",
+            "配置双显三模输出、屏幕刷新率与快速硬件开关",
+        ),
+        GuiTab::DisplayColor => (
+            "屏幕色彩",
+            "调节实时色彩增益与管理系统 ICC 校色配置文件",
+        ),
+        GuiTab::SysInfo => (
+            "系统硬件",
+            "按需读取处理器、显卡、内存与存储设备健康状态",
+        ),
     }
 }
 
@@ -396,18 +610,12 @@ impl eframe::App for MechrevoGuiApp {
         }
 
         // 1. Bottom Status Bar (0-CLS Stabilized)
-        let chassis = self.info.as_ref().map(|i| i.chassis.as_str()).unwrap_or("MECHREVO Laptop");
-        render_status_bar(
-            ctx,
-            &mut self.status_message,
-            chassis,
-            &mut self.minimize_to_tray,
-            &mut self.autostart,
-            &self.action_tx,
-        );
+        render_status_bar(ctx, &mut self.status_message);
 
-        // 2. Top Navigation Bar
-        egui::TopBottomPanel::top("top_panel")
+        // 2. Left Navigation Sidebar
+        egui::SidePanel::left("nav_sidebar")
+            .exact_width(theme::SIDEBAR_WIDTH)
+            .resizable(false)
             .frame(
                 egui::Frame::none()
                     .fill(theme::BG_PANEL)
@@ -415,202 +623,268 @@ impl eframe::App for MechrevoGuiApp {
                     .inner_margin(theme::MARGIN_PANEL),
             )
             .show(ctx, |ui| {
+                // Brand block
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if let Some(ref tex) = self.brand_logo {
-                        ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(22.0)));
-                        ui.add_space(4.0);
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(24.0)));
                     }
-                    ui.label(
-                        RichText::new("MECHREVO")
-                            .color(theme::ACCENT_CYAN)
-                            .strong()
-                            .size(16.5),
-                    );
-                    ui.label(
-                        RichText::new("控制中心")
-                            .color(Color32::WHITE)
-                            .strong()
-                            .size(16.5),
-                    );
-                    ui.label(
-                        RichText::new("v0.2.0")
-                            .color(theme::TEXT_MUTED)
-                            .size(11.0),
-                    );
-
-                    if let Some(ref info) = self.info {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(
-                            RichText::new(format!("• {}", info.chassis))
+                            RichText::new("机械革命")
+                                .color(theme::TEXT_PRIMARY)
+                                .strong()
+                                .size(14.5),
+                        );
+                        ui.label(
+                            RichText::new("控制中心 · v0.2.0")
+                                .color(theme::TEXT_MUTED)
+                                .size(10.5),
+                        );
+                    });
+                });
+                if let Some(ref info) = self.info {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&info.chassis)
                                 .color(theme::TEXT_SECONDARY)
-                                .size(11.5),
-                        );
+                                .size(11.0),
+                        )
+                        .truncate(true),
+                    )
+                    .on_hover_text(&info.chassis);
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Navigation items
+                let nav_items = [
+                    (GuiTab::Performance, "性能与散热", "nav_perf", icons::SVG_SPEEDOMETER),
+                    (GuiTab::General, "设备与显示", "nav_dev", icons::SVG_SLIDERS),
+                    (GuiTab::DisplayColor, "屏幕色彩", "nav_color", icons::SVG_PALETTE),
+                    (GuiTab::SysInfo, "系统硬件", "nav_sys", icons::SVG_INFO),
+                ];
+                for (tab, label, icon_name, icon_svg) in nav_items {
+                    if render_nav_item(ui, label, icon_name, icon_svg, self.active_tab == tab) {
+                        self.switch_tab(tab);
                     }
+                    ui.add_space(3.0);
+                }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let refresh_btn = icons::render_icon_button(
-                            ui,
-                            if self.is_loading { "刷新中..." } else { "刷新" },
-                            "refresh",
-                            icons::SVG_REFRESH,
-                            Vec2::splat(12.0),
-                            Color32::WHITE,
-                            false,
-                        );
-                        if refresh_btn.clicked() {
-                            self.is_loading = true;
-                            let _ = self.action_tx.send(IpcAction::Refresh);
-                        }
+                // Bottom anchored live hardware summary + persistent preferences
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.separator();
+                        ui.add_space(2.0);
+                        render_sidebar_summary(ui, self.info.as_ref());
+                        ui.add_space(4.0);
 
-                        let auto_resp = ui.checkbox(&mut self.auto_refresh, "自动遥测 (2s)");
+                        let auto_resp = ui
+                            .checkbox(&mut self.auto_refresh, "自动遥测 (2s)")
+                            .on_hover_text("开启后每 2 秒自动刷新温度、功耗与风扇转速");
                         if auto_resp.changed() {
                             self.auto_refresh_active
                                 .store(self.auto_refresh, Ordering::Relaxed);
                         }
 
-                        if let Some(ref info) = self.info {
-                            if info.ac_online {
-                                icons::render_badge(
-                                    ui,
-                                    "AC 适配器供电",
-                                    Color32::from_rgb(20, 83, 45),
-                                    Color32::from_rgb(187, 247, 208),
-                                    Some(("ac_online", icons::SVG_AC_PLUG)),
-                                );
-                            } else {
-                                icons::render_badge(
-                                    ui,
-                                    "正在使用电池",
-                                    Color32::from_rgb(124, 45, 18),
-                                    Color32::from_rgb(254, 215, 170),
-                                    Some(("bat_online", icons::SVG_BATTERY)),
-                                );
-                            }
+                        ui.checkbox(&mut self.minimize_to_tray, "关闭最小化到托盘")
+                            .on_hover_text("点击关闭窗口按钮时最小化到系统托盘，而非退出程序");
+
+                        let autostart_resp = ui
+                            .checkbox(&mut self.autostart, "开机静默自启")
+                            .on_hover_text("开机登录桌面后自动静默启动并常驻系统托盘");
+                        if autostart_resp.changed() {
+                            let _ = self.action_tx.send(IpcAction::SetAutostart(self.autostart));
                         }
                     });
                 });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                    let tabs = [
-                        (GuiTab::Performance, "性能与散热"),
-                        (GuiTab::General, "常规与设备"),
-                        (GuiTab::DisplayColor, "显示色彩"),
-                        (GuiTab::SysInfo, "系统信息"),
-                    ];
-                    for (tab, label) in tabs {
-                        if render_pill_button(
-                            ui,
-                            label,
-                            self.active_tab == tab,
-                            theme::ACCENT_CYAN,
-                        ) {
-                            self.active_tab = tab;
-                            match tab {
-                                GuiTab::Performance => {}
-                                GuiTab::General => {
-                                    if !self.phase2_loaded_once {
-                                        let _ = self.action_tx.send(IpcAction::FetchPhase2State);
-                                    }
-                                }
-                                GuiTab::DisplayColor => {
-                                    if !self.color_loaded_once {
-                                        let _ = self.action_tx.send(IpcAction::FetchColorState);
-                                    }
-                                }
-                                GuiTab::SysInfo => {
-                                    if self.detailed_sysinfo.is_none() && !self.sysinfo_loading {
-                                        self.sysinfo_loading = true;
-                                        let _ = self.action_tx.send(IpcAction::FetchDetailedSysInfo);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
             });
 
-        // 3. Central Scrollable Content
+        // 3. Central Scrollable & Centered Max-Width Content
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(theme::BG_BASE)
-                    .inner_margin(Margin::symmetric(14.0, 10.0)),
-            )
+            .frame(egui::Frame::none().fill(theme::BG_BASE))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        match self.active_tab {
-                            GuiTab::Performance => {
-                                let active_profile = self.info.as_ref().map(|i| i.active_profile.as_str()).unwrap_or("balanced");
-                                let is_boost = self.info.as_ref().and_then(|i| i.fan_boost).unwrap_or(false);
-                                let (bat_pct, bat_status, bat_th) = self.info.as_ref()
-                                    .map(|i| (
-                                        i.battery_percent.unwrap_or(100),
-                                        i.battery_status.as_deref().unwrap_or("Full"),
-                                        i.battery_threshold.unwrap_or(80),
-                                    ))
-                                    .unwrap_or((100, "Full", 80));
-                                let kbd_br = self.info.as_ref().and_then(|i| i.keyboard_brightness).unwrap_or(50);
+                        let avail_w = ui.available_width();
+                        let content_w = avail_w.min(theme::CONTENT_MAX_WIDTH);
+                        let side_pad = ((avail_w - content_w) * 0.5).max(0.0);
+                        let inner_w = (content_w - 36.0).max(320.0);
 
-                                render_profile_section(ui, active_profile, &self.action_tx);
-                                ui.add_space(theme::SPACING_SECTION);
+                        egui::Frame::none()
+                            .inner_margin(Margin {
+                                left: side_pad + 18.0,
+                                right: side_pad + 18.0,
+                                top: 18.0,
+                                bottom: 20.0,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
 
-                                render_cooling_section(ui, is_boost, &self.action_tx);
-                                ui.add_space(theme::SPACING_SECTION);
+                                // Clean Page Header
+                                let (title, subtitle) = page_header_meta(self.active_tab);
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.label(
+                                            RichText::new(title)
+                                                .color(theme::TEXT_PRIMARY)
+                                                .strong()
+                                                .size(18.0),
+                                        );
+                                        ui.label(
+                                            RichText::new(subtitle)
+                                                .color(theme::TEXT_MUTED)
+                                                .size(11.5),
+                                        );
+                                    });
 
-                                render_battery_section(
-                                    ui,
-                                    bat_pct,
-                                    bat_status,
-                                    bat_th,
-                                    &mut self.custom_battery_th,
-                                    &self.action_tx,
-                                );
-                                ui.add_space(theme::SPACING_SECTION);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| match self.active_tab {
+                                            GuiTab::Performance => {
+                                                let btn = icons::render_icon_button(
+                                                    ui,
+                                                    if self.is_loading { "刷新中..." } else { "刷新" },
+                                                    "refresh_hdr",
+                                                    icons::SVG_REFRESH,
+                                                    Vec2::splat(12.0),
+                                                    theme::TEXT_PRIMARY,
+                                                    false,
+                                                );
+                                                if btn.clicked() {
+                                                    self.is_loading = true;
+                                                    let _ = self.action_tx.send(IpcAction::Refresh);
+                                                }
+                                            }
+                                            GuiTab::General => {
+                                                if render_secondary_button(ui, "刷新状态").clicked() {
+                                                    let _ = self
+                                                        .action_tx
+                                                        .send(IpcAction::FetchPhase2State);
+                                                }
+                                            }
+                                            GuiTab::DisplayColor => {
+                                                if render_secondary_button(ui, "重新扫描 ICC")
+                                                    .clicked()
+                                                {
+                                                    let _ = self
+                                                        .action_tx
+                                                        .send(IpcAction::FetchColorState);
+                                                }
+                                            }
+                                            GuiTab::SysInfo => {
+                                                let label = if self.sysinfo_loading {
+                                                    "正在检测..."
+                                                } else {
+                                                    "重新检测硬件"
+                                                };
+                                                if render_secondary_button(ui, label).clicked()
+                                                    && !self.sysinfo_loading
+                                                {
+                                                    self.sysinfo_loading = true;
+                                                    let _ = self
+                                                        .action_tx
+                                                        .send(IpcAction::FetchDetailedSysInfo);
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(14.0);
 
-                                render_keyboard_section(
-                                    ui,
-                                    kbd_br,
-                                    &mut self.custom_kbd_br,
-                                    &self.action_tx,
-                                );
-                                ui.add_space(theme::SPACING_SECTION);
+                                match self.active_tab {
+                                    GuiTab::Performance => {
+                                        let active_profile = self
+                                            .info
+                                            .as_ref()
+                                            .map(|i| i.active_profile.as_str())
+                                            .unwrap_or("balanced");
+                                        let is_boost = self
+                                            .info
+                                            .as_ref()
+                                            .and_then(|i| i.fan_boost)
+                                            .unwrap_or(false);
+                                        let (bat_pct, bat_status, bat_th) = self
+                                            .info
+                                            .as_ref()
+                                            .map(|i| {
+                                                (
+                                                    i.battery_percent.unwrap_or(100),
+                                                    i.battery_status.as_deref().unwrap_or("Full"),
+                                                    i.battery_threshold.unwrap_or(80),
+                                                )
+                                            })
+                                            .unwrap_or((100, "Full", 80));
+                                        let kbd_br = self
+                                            .info
+                                            .as_ref()
+                                            .and_then(|i| i.keyboard_brightness)
+                                            .unwrap_or(50);
 
-                                render_telemetry_section(ui, self.info.as_ref());
-                            }
-                            GuiTab::General => {
-                                render_general_tab(
-                                    ui,
-                                    self.mux_mode,
-                                    self.mux_error.as_deref(),
-                                    &self.switches,
-                                    self.display_info.as_ref(),
-                                    &mut self.display_prefs,
-                                    &self.action_tx,
-                                );
-                            }
-                            GuiTab::DisplayColor => {
-                                render_display_color_tab(
-                                    ui,
-                                    &mut self.color_settings,
-                                    self.active_icc.as_deref(),
-                                    &self.icc_profiles,
-                                    &mut self.selected_icc_idx,
-                                    &self.action_tx,
-                                );
-                            }
-                            GuiTab::SysInfo => {
-                                render_sysinfo_tab(
-                                    ui,
-                                    self.detailed_sysinfo.as_ref(),
-                                    &mut self.sysinfo_loading,
-                                    &self.action_tx,
-                                );
-                            }
-                        }
-                        ui.add_space(12.0);
+                                        render_profile_section(ui, active_profile, &self.action_tx);
+                                        ui.add_space(theme::SPACING_SECTION);
+
+                                        render_cooling_section(ui, is_boost, &self.action_tx);
+                                        ui.add_space(theme::SPACING_SECTION);
+
+                                        render_battery_section(
+                                            ui,
+                                            bat_pct,
+                                            bat_status,
+                                            bat_th,
+                                            &mut self.custom_battery_th,
+                                            &self.action_tx,
+                                        );
+                                        ui.add_space(theme::SPACING_SECTION);
+
+                                        render_keyboard_section(
+                                            ui,
+                                            kbd_br,
+                                            &mut self.custom_kbd_br,
+                                            &self.action_tx,
+                                        );
+                                        ui.add_space(theme::SPACING_SECTION);
+
+                                        render_telemetry_section(ui, self.info.as_ref());
+                                    }
+                                    GuiTab::General => {
+                                        render_general_tab(
+                                            ui,
+                                            self.mux_mode,
+                                            self.mux_error.as_deref(),
+                                            &self.switches,
+                                            self.display_info.as_ref(),
+                                            &mut self.display_prefs,
+                                            &self.action_tx,
+                                        );
+                                    }
+                                    GuiTab::DisplayColor => {
+                                        render_display_color_tab(
+                                            ui,
+                                            &mut self.color_settings,
+                                            self.active_icc.as_deref(),
+                                            &self.icc_profiles,
+                                            &mut self.selected_icc_idx,
+                                            &self.action_tx,
+                                        );
+                                    }
+                                    GuiTab::SysInfo => {
+                                        render_sysinfo_tab(
+                                            ui,
+                                            self.detailed_sysinfo.as_ref(),
+                                            &mut self.sysinfo_loading,
+                                            &self.action_tx,
+                                        );
+                                    }
+                                }
+                            });
                     });
             });
     }
