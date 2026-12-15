@@ -1,14 +1,18 @@
 //! Windows hardware backend powered by `UWACPIDriver.sys` (`\\.\ACPIDriver`) and native Win32 APIs.
 
 pub mod devices;
+pub mod display;
 pub mod ec_transport;
 pub mod power;
+pub mod sysinfo;
 pub mod uefi;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::backend::{HardwareBackend, HardwareSwitch, HardwareSwitchesState, MuxMode};
+use crate::backend::{
+    HardwareBackend, HardwareSwitch, HardwareSwitchesState, MuxMode, SystemHardwareInfo,
+};
 use crate::config::get_profile_by_name;
 use crate::core::battery::{MAX_THRESHOLD, MIN_THRESHOLD};
 use crate::core::platform::ProfileApplyResult;
@@ -558,6 +562,10 @@ impl<T: EcTransport, P: WinPlatformOps> HardwareBackend for WindowsBackend<T, P>
             HardwareSwitch::Wifi => self.devices.set_wifi_enabled(enable),
             HardwareSwitch::Bluetooth => self.devices.set_bluetooth_enabled(enable),
         }
+    }
+
+    fn get_detailed_sysinfo(&self) -> Result<SystemHardwareInfo> {
+        sysinfo::collect_system_hardware_info()
     }
 }
 
