@@ -1,6 +1,8 @@
 //! High-fidelity SVG vector icons and rendering utilities, eliminating Unicode/Emoji dependencies.
 
-use eframe::egui::{self, Color32, Image, Margin, Response, Rounding, Sense, Vec2};
+use eframe::egui::{self, Color32, Image, Response, Sense, Stroke, Vec2};
+
+use super::theme;
 
 pub const APP_LOGO_ICO: &[u8] = include_bytes!("../../gui/controlcenter_MR.ico");
 pub const TRAY_OFFICE_ICO: &[u8] = include_bytes!("../../gui/TrayIcon/tray_icon_office_mode.ico");
@@ -33,6 +35,12 @@ pub const SVG_AC_PLUG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox
 
 pub const SVG_ACTIVITY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>"#;
 
+pub const SVG_SLIDERS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>"#;
+
+pub const SVG_PALETTE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1.2"/><circle cx="17.5" cy="10.5" r="1.2"/><circle cx="8.5" cy="7.5" r="1.2"/><circle cx="6.5" cy="12.5" r="1.2"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-5.2-4.5-8.6-10-8.6z"/></svg>"#;
+
+pub const SVG_INFO: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>"#;
+
 /// Renders an SVG icon with customizable size and color tint.
 pub fn render_svg(
     ui: &mut egui::Ui,
@@ -57,32 +65,36 @@ pub fn render_status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) -> Resp
     response
 }
 
-/// Renders a modern rounded badge pill (Rounding::same(12.0)) with optional vector icon.
+/// Renders a compact rounded status pill that shrink-wraps its content in any layout direction.
 pub fn render_badge(
     ui: &mut egui::Ui,
     text: &str,
     bg: Color32,
     fg: Color32,
     icon: Option<(&'static str, &'static str)>,
-) {
-    egui::Frame::none()
+) -> Response {
+    let label = egui::RichText::new(text).color(fg).strong().size(11.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 2.5);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let btn = if let Some((name, svg)) = icon {
+            let uri = format!("bytes://mechrevo_icon_{name}.svg");
+            let image = Image::from_bytes(uri, svg.as_bytes())
+                .fit_to_exact_size(Vec2::splat(11.0))
+                .tint(fg);
+            egui::Button::image_and_text(image, label)
+        } else {
+            egui::Button::new(label)
+        }
         .fill(bg)
-        .rounding(Rounding::same(12.0))
-        .inner_margin(Margin::symmetric(8.0, 2.5))
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                if let Some((name, svg)) = icon {
-                    render_svg(ui, name, svg, Vec2::splat(11.0), fg);
-                }
-                ui.label(
-                    egui::RichText::new(text)
-                        .color(fg)
-                        .strong()
-                        .size(11.0),
-                );
-            });
-        });
+        .stroke(Stroke::NONE)
+        .rounding(theme::ROUNDING_PILL)
+        .min_size(Vec2::ZERO)
+        .sense(Sense::hover());
+
+        ui.add(btn)
+    })
+    .inner
 }
 
 /// Renders an `egui::Button` containing an SVG icon on the left and text on the right.
@@ -343,6 +355,31 @@ mod tests {
         let mut buf = vec![0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80];
         bgra_to_rgba_in_place(&mut buf);
         assert_eq!(buf, vec![0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0x80]);
+    }
+
+    #[test]
+    fn test_render_badge_does_not_stretch_in_right_to_left() {
+        let ctx = egui::Context::default();
+        let mut badge_width = 0.0_f32;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_min_width(1000.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let resp = render_badge(
+                        ui,
+                        "AC 适配器供电",
+                        Color32::from_rgb(20, 83, 45),
+                        Color32::WHITE,
+                        Some(("ac_test", SVG_AC_PLUG)),
+                    );
+                    badge_width = resp.rect.width();
+                });
+            });
+        });
+        assert!(
+            badge_width > 20.0 && badge_width < 200.0,
+            "Badge must shrink-wrap its content in right_to_left layout, got width={badge_width}"
+        );
     }
 
     #[cfg(windows)]
