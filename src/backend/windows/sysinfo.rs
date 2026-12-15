@@ -251,23 +251,24 @@ mod win_sysinfo {
         let mut physical_cores = 0u32;
         let mut logical_processors = 0u32;
 
-        while offset + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= valid_len {
-            // SAFETY: Unaligned read of `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` header within bounds.
-            let entry = unsafe {
-                buf.as_ptr()
-                    .add(offset)
-                    .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()
-                    .read_unaligned()
-            };
-            let entry_size = entry.Size as usize;
-            if entry_size == 0 || offset + entry_size > valid_len {
+        // Loop only requires the 8-byte header (`Relationship` + `Size`) because variable-length
+        // `RelationProcessorCore` records (48 bytes) are smaller than the full union size.
+        while offset + 8 <= valid_len {
+            let relationship = i32::from_ne_bytes(
+                buf[offset..offset + 4].try_into().unwrap_or([0; 4]),
+            );
+            let entry_size = u32::from_ne_bytes(
+                buf[offset + 4..offset + 8].try_into().unwrap_or([0; 4]),
+            ) as usize;
+            if entry_size < 40 || offset + entry_size > valid_len {
                 break;
             }
-            if entry.Relationship == RelationProcessorCore {
+            if relationship == RelationProcessorCore {
                 physical_cores = physical_cores.saturating_add(1);
-                // SAFETY: `entry.Relationship == RelationProcessorCore` guarantees `Anonymous.Processor` is active.
-                let proc_rel = unsafe { entry.Anonymous.Processor };
-                let groups = usize::from(proc_rel.GroupCount);
+                let group_count = u16::from_ne_bytes(
+                    buf[offset + 30..offset + 32].try_into().unwrap_or([0; 2]),
+                );
+                let groups = usize::from(group_count);
                 let base_mask_offset = offset + 32; // Header (8B) + Flags/EfficiencyClass/Reserved(22B) + GroupCount(2B)
                 for g in 0..groups {
                     let mask_pos = base_mask_offset + g * 16; // GROUP_AFFINITY is 16 bytes on 64-bit Windows

@@ -5,6 +5,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 #[cfg(windows)]
 use mechrevo::backend::HardwareBackend;
+use mechrevo::backend::{HardwareSwitch, HardwareSwitchesState, MuxMode, SystemHardwareInfo};
 use mechrevo::daemon::{IpcRequest, IpcResponse};
 use mechrevo::error::{MechrevoError, Result};
 use mechrevo::hal::SysfsContext;
@@ -60,12 +61,34 @@ enum Commands {
     ReloadProfile,
     /// Launch the MECHREVO Control Center GUI
     Gui,
-    /// Read-only hardware diagnostic probe (Windows Phase 0 verification)
+    /// Probe read-only hardware diagnostic probe (Windows Phase 0 verification)
     Probe {
         /// Also scan keyboard backlight candidate EC registers (0x0766..0x076E, 0x078C, 0x1800..0x180F)
         #[arg(long)]
         kbd_scan: bool,
     },
+    /// Query or switch display MUX mode via UEFI NVRAM (Windows; requires reboot)
+    Mux {
+        /// Optional target mode: igpu, dgpu, hybrid
+        #[arg(value_parser = ["igpu", "dgpu", "hybrid"])]
+        mode: Option<String>,
+    },
+    /// Query or set primary display refresh rate in Hz (Windows Session 1)
+    Refresh {
+        /// Optional target refresh rate in Hz (e.g. 60, 165)
+        #[arg(value_name = "HZ")]
+        hz: Option<u32>,
+    },
+    /// Query or control fast hardware switches and Windows device toggles
+    Switch {
+        /// Switch name: win-lock, fn-lock, num-lock, usb-charger, ac-recovery, touchpad, camera, wifi, bluetooth
+        name: Option<String>,
+        /// Target state: on, off, 1, 0
+        #[arg(value_parser = ["on", "off", "1", "0"])]
+        state: Option<String>,
+    },
+    /// Show detailed hardware inventory (CPU, GPU clocks, RAM, SSD SMART)
+    Sysinfo,
 }
 
 fn send_ipc_command(req: &IpcRequest) -> Option<IpcResponse> {
@@ -564,6 +587,336 @@ fn cmd_gui() -> Result<()> {
     }
 }
 
+fn cmd_mux(mode: Option<&str>) -> Result<()> {
+    match mode {
+        None => {
+            if let Some(resp) = send_ipc_command(&IpcRequest::GetMux) {
+                if resp.success {
+                    if let Some(ref json) = resp.message {
+                        let current: MuxMode = serde_json::from_str(json)
+                            .map_err(|e| MechrevoError::Ipc(e.to_string()))?;
+                        println!("[*] Current Display MUX Mode: {}", current);
+                        return Ok(());
+                    }
+                } else {
+                    eprintln!("[!] Error: {}", resp.error.unwrap_or_default());
+                    std::process::exit(1);
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let backend = mechrevo::backend::windows::WindowsBackend::open()?;
+                let current = backend.get_mux_mode()?;
+                println!("[*] Current Display MUX Mode: {}", current);
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                Err(MechrevoError::HardwareInterface(
+                    "Display MUX control is only supported on Windows UEFI systems".to_string(),
+                ))
+            }
+        }
+        Some(target_str) => {
+            let target: MuxMode = target_str.parse()?;
+            if let Some(resp) = send_ipc_command(&IpcRequest::SetMux { mode: target }) {
+                if resp.success {
+                    println!("[+] {}", resp.message.unwrap_or_default());
+                    return Ok(());
+                } else {
+                    eprintln!("[!] Error: {}", resp.error.unwrap_or_default());
+                    std::process::exit(1);
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                ensure_direct_ec_write_safe()?;
+                let backend = mechrevo::backend::windows::WindowsBackend::open()?;
+                backend.set_mux_mode(target)?;
+                println!(
+                    "[+] Display MUX mode set to {} (已写入 UEFI 变量，请重启电脑生效)",
+                    target
+                );
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = target;
+                Err(MechrevoError::HardwareInterface(
+                    "Display MUX control is only supported on Windows UEFI systems".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+fn cmd_refresh(hz: Option<u32>) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use mechrevo::backend::windows::display::{
+            query_primary_display_refresh, set_primary_display_refresh,
+        };
+        match hz {
+            None => {
+                let info = query_primary_display_refresh()?;
+                let rates: Vec<String> = info.supported_hz.iter().map(|r| format!("{r} Hz")).collect();
+                println!(
+                    "[*] Primary Display: {}x{} @ {} Hz",
+                    info.width, info.height, info.current_hz
+                );
+                println!("    Supported Rates: {}", rates.join(", "));
+                Ok(())
+            }
+            Some(target_hz) => {
+                set_primary_display_refresh(target_hz)?;
+                println!("[+] Primary display refresh rate set to {} Hz", target_hz);
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hz;
+        Err(MechrevoError::HardwareInterface(
+            "Refresh rate CLI switching is only supported on Windows".to_string(),
+        ))
+    }
+}
+
+fn format_switch_state(val: Option<bool>) -> &'static str {
+    match val {
+        Some(true) => "ON",
+        Some(false) => "OFF",
+        None => "N/A",
+    }
+}
+
+fn read_all_switches() -> Result<HardwareSwitchesState> {
+    let state = if let Some(resp) = send_ipc_command(&IpcRequest::GetSwitches) {
+        if resp.success {
+            if let Some(ref json) = resp.message {
+                serde_json::from_str::<HardwareSwitchesState>(json)
+                    .map_err(|e| MechrevoError::Ipc(e.to_string()))?
+            } else {
+                HardwareSwitchesState::default()
+            }
+        } else {
+            return Err(MechrevoError::HardwareInterface(
+                resp.error.unwrap_or_else(|| "Failed to query switches".to_string()),
+            ));
+        }
+    } else {
+        #[cfg(windows)]
+        {
+            mechrevo::backend::windows::WindowsBackend::open()?.get_switches()
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(MechrevoError::HardwareInterface(
+                "Hardware switch controls are only supported on Windows".to_string(),
+            ));
+        }
+    };
+
+    #[cfg(windows)]
+    let state = {
+        let mut s = state;
+        if s.num_lock.is_none() {
+            s.num_lock = mechrevo::backend::windows::devices::get_num_lock_state();
+        }
+        s
+    };
+    Ok(state)
+}
+
+fn print_switches_table(state: &HardwareSwitchesState) {
+    let rows = [
+        (HardwareSwitch::WinLock, state.win_lock),
+        (HardwareSwitch::FnLock, state.fn_lock),
+        (HardwareSwitch::NumLock, state.num_lock),
+        (HardwareSwitch::UsbCharger, state.usb_charger),
+        (HardwareSwitch::AcRecovery, state.ac_recovery),
+        (HardwareSwitch::Touchpad, state.touchpad),
+        (HardwareSwitch::Camera, state.camera),
+        (HardwareSwitch::Wifi, state.wifi),
+        (HardwareSwitch::Bluetooth, state.bluetooth),
+    ];
+    println!("==================================================");
+    println!("   MECHREVO Hardware Switches & Device Toggles");
+    println!("==================================================");
+    for (sw, val) in rows {
+        println!(
+            "  {:<13} {:<5} ({})",
+            sw.as_slug(),
+            format!("[{}]", format_switch_state(val)),
+            sw.display_zh()
+        );
+    }
+    println!("==================================================");
+}
+
+fn cmd_switch(name: Option<&str>, state: Option<&str>) -> Result<()> {
+    let Some(name_str) = name else {
+        let all = read_all_switches()?;
+        print_switches_table(&all);
+        return Ok(());
+    };
+
+    let sw: HardwareSwitch = name_str.parse()?;
+    let Some(state_str) = state else {
+        let all = read_all_switches()?;
+        let val = match sw {
+            HardwareSwitch::WinLock => all.win_lock,
+            HardwareSwitch::FnLock => all.fn_lock,
+            HardwareSwitch::NumLock => all.num_lock,
+            HardwareSwitch::UsbCharger => all.usb_charger,
+            HardwareSwitch::AcRecovery => all.ac_recovery,
+            HardwareSwitch::Touchpad => all.touchpad,
+            HardwareSwitch::Camera => all.camera,
+            HardwareSwitch::Wifi => all.wifi,
+            HardwareSwitch::Bluetooth => all.bluetooth,
+        };
+        println!("[*] {} ({}): {}", sw.as_slug(), sw.display_zh(), format_switch_state(val));
+        return Ok(());
+    };
+
+    let enable = state_str == "on" || state_str == "1";
+
+    if sw.is_session_local() {
+        #[cfg(windows)]
+        {
+            mechrevo::backend::windows::devices::set_num_lock_state(enable)?;
+            println!("[+] {} set to {}", sw.as_slug(), if enable { "on" } else { "off" });
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = enable;
+            return Err(MechrevoError::HardwareInterface(
+                "NumLock control is only supported on Windows".to_string(),
+            ));
+        }
+    }
+
+    if let Some(resp) = send_ipc_command(&IpcRequest::SetSwitch {
+        switch: sw,
+        enable,
+    }) {
+        if resp.success {
+            println!("[+] {}", resp.message.unwrap_or_default());
+            return Ok(());
+        } else {
+            eprintln!("[!] Error: {}", resp.error.unwrap_or_default());
+            std::process::exit(1);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if !matches!(sw, HardwareSwitch::Wifi | HardwareSwitch::Bluetooth) {
+            ensure_direct_ec_write_safe()?;
+        }
+        let backend = mechrevo::backend::windows::WindowsBackend::open()?;
+        backend.set_switch(sw, enable)?;
+        println!("[+] {} set to {}", sw.as_slug(), if enable { "on" } else { "off" });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (sw, enable);
+        Err(MechrevoError::HardwareInterface(
+            "Hardware switch controls are only supported on Windows".to_string(),
+        ))
+    }
+}
+
+fn format_gb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+fn cmd_sysinfo() -> Result<()> {
+    let info: SystemHardwareInfo = if let Some(resp) = send_ipc_command(&IpcRequest::GetDetailedSysInfo) {
+        if resp.success {
+            if let Some(ref json) = resp.message {
+                serde_json::from_str(json).map_err(|e| MechrevoError::Ipc(e.to_string()))?
+            } else {
+                return Err(MechrevoError::Ipc("Empty sysinfo IPC response".to_string()));
+            }
+        } else {
+            return Err(MechrevoError::HardwareInterface(
+                resp.error.unwrap_or_else(|| "Failed to query sysinfo".to_string()),
+            ));
+        }
+    } else {
+        #[cfg(windows)]
+        {
+            mechrevo::backend::windows::sysinfo::collect_system_hardware_info()?
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(MechrevoError::HardwareInterface(
+                "Detailed Windows sysinfo inventory is only supported on Windows".to_string(),
+            ));
+        }
+    };
+
+    println!("==================================================");
+    println!("   MECHREVO Hardware Inventory (On-Demand)");
+    println!("==================================================");
+    let mhz_str = info
+        .cpu
+        .base_mhz
+        .map(|m| format!(", {m} MHz"))
+        .unwrap_or_default();
+    println!("[*] CPU: {}{}", info.cpu.name, mhz_str);
+    println!(
+        "    Topology: {} Core(s), {} Logical Processor(s)",
+        info.cpu.physical_cores, info.cpu.logical_processors
+    );
+
+    println!("[*] GPUs:");
+    if info.gpus.is_empty() {
+        println!("    (None detected)");
+    } else {
+        for gpu in &info.gpus {
+            println!("    - {}", gpu);
+        }
+    }
+    if let (Some(core), Some(mem)) = (info.gpu_core_clock_mhz, info.gpu_mem_clock_mhz) {
+        println!("    NVIDIA Clocks: Core {} MHz | Memory {} MHz", core, mem);
+    }
+
+    println!(
+        "[*] Memory: {:.1} GB / {:.1} GB ({}%)",
+        format_gb(info.ram_used_bytes),
+        format_gb(info.ram_total_bytes),
+        info.ram_load_percent
+    );
+
+    println!("[*] Storage Devices:");
+    if info.disks.is_empty() {
+        println!("    (None detected)");
+    } else {
+        for disk in &info.disks {
+            println!("    - {} ({})", disk.model, disk.interface);
+            match (disk.power_cycles, disk.power_on_hours) {
+                (Some(cycles), Some(hours)) => {
+                    let days = hours / 24;
+                    let rem = hours % 24;
+                    println!("      SMART: 通电 {} 次 | 使用时间 {} 日 {} 时", cycles, days, rem);
+                }
+                _ => {
+                    println!("      SMART: 需要管理员权限或 mechrevo-ctld 服务读取健康日志");
+                }
+            }
+        }
+    }
+    println!("==================================================");
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     let ctx = SysfsContext::new();
@@ -580,6 +933,10 @@ fn main() {
             println!("{}", mechrevo::probe::run_probe(kbd_scan));
             Ok(())
         }
+        Commands::Mux { mode } => cmd_mux(mode.as_deref()),
+        Commands::Refresh { hz } => cmd_refresh(hz),
+        Commands::Switch { name, state } => cmd_switch(name.as_deref(), state.as_deref()),
+        Commands::Sysinfo => cmd_sysinfo(),
     };
 
     if let Err(e) = result {
