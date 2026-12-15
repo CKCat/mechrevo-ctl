@@ -1,14 +1,13 @@
-//! Battery health and charge conservation threshold component.
+//! Battery health and charge conservation threshold row component.
 
 use std::sync::mpsc::Sender;
-use eframe::egui::{self, RichText, Stroke, Vec2};
+use eframe::egui::{self, RichText};
 
-use crate::gui::components::render_pill_button;
-use crate::gui::icons;
+use crate::gui::components::{render_pill_button, render_secondary_button};
 use crate::gui::theme;
 use crate::gui::worker::IpcAction;
 
-pub fn render_battery_section(
+pub fn render_battery_row(
     ui: &mut egui::Ui,
     percent: u32,
     status: &str,
@@ -16,93 +15,56 @@ pub fn render_battery_section(
     custom_th: &mut u32,
     action_tx: &Sender<IpcAction>,
 ) {
-    egui::Frame::none()
-        .fill(theme::BG_CARD)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-        .rounding(theme::ROUNDING_CONTAINER)
-        .inner_margin(theme::MARGIN_CARD)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                icons::render_svg(ui, "battery", icons::SVG_BATTERY, Vec2::splat(15.0), theme::TEXT_SECONDARY);
-                ui.label(
-                    RichText::new("电池健康与充电养护 (BATTERY CONSERVATION)")
-                        .color(theme::TEXT_SECONDARY)
-                        .strong()
-                        .size(13.0),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "当前电量: {}% ({}) | 当前养护上限: {}%",
-                            percent, status, current_th
-                        ))
-                        .color(theme::TEXT_SECONDARY)
-                        .size(11.5),
-                    );
-                });
-            });
-            ui.add_space(8.0);
-
-            // Progress Bar
-            let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .show_percentage()
-                    .animate(false),
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("电池充电上限")
+                .color(theme::TEXT_PRIMARY)
+                .strong()
+                .size(12.5),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("当前电量 {percent}% ({status}) · 上限 {current_th}%"))
+                    .color(theme::TEXT_SECONDARY)
+                    .monospace()
+                    .size(11.5),
             );
-            ui.add_space(8.0);
+        });
+    });
+    ui.add_space(6.0);
 
-            // Row with Presets on Left and Custom Slider on Right
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Right side: Custom slider & Apply button
-                    let btn = ui.button(RichText::new("应用阈值").size(11.5));
-                    if btn.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
+    ui.add(
+        egui::ProgressBar::new(frac)
+            .fill(theme::ACCENT_CYAN)
+            .desired_height(6.0)
+            .animate(false),
+    );
+    ui.add_space(8.0);
+
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if render_secondary_button(ui, "应用").clicked() {
+                let _ = action_tx.send(IpcAction::SetBattery(*custom_th));
+            }
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = 136.0;
+                ui.add(egui::Slider::new(custom_th, 50..=100).suffix("%"));
+            });
+
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (val, label, accent) in [
+                    (60, "60% 深度养护", theme::ACCENT_ORANGE),
+                    (80, "80% 常年插电", theme::ACCENT_CYAN),
+                    (100, "100% 满电备战", theme::ACCENT_GREEN),
+                ] {
+                    if render_pill_button(ui, label, current_th == val, accent) {
+                        *custom_th = val;
+                        let _ = action_tx.send(IpcAction::SetBattery(val));
                     }
-                    if btn.clicked() {
-                        let _ = action_tx.send(IpcAction::SetBattery(*custom_th));
-                    }
-                    ui.add_sized(
-                        [90.0, 20.0],
-                        egui::Slider::new(custom_th, 50..=100).suffix("%"),
-                    );
-
-                    // Left side: Presets
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("预设:").size(12.0).color(theme::TEXT_SECONDARY));
-
-                        if render_pill_button(
-                            ui,
-                            "80% 常年插电",
-                            current_th == 80,
-                            theme::ACCENT_CYAN,
-                        ) {
-                            *custom_th = 80;
-                            let _ = action_tx.send(IpcAction::SetBattery(80));
-                        }
-
-                        if render_pill_button(
-                            ui,
-                            "100% 满电备战",
-                            current_th == 100,
-                            theme::ACCENT_GREEN,
-                        ) {
-                            *custom_th = 100;
-                            let _ = action_tx.send(IpcAction::SetBattery(100));
-                        }
-
-                        if render_pill_button(
-                            ui,
-                            "60% 深度养护",
-                            current_th == 60,
-                            theme::ACCENT_ORANGE,
-                        ) {
-                            *custom_th = 60;
-                            let _ = action_tx.send(IpcAction::SetBattery(60));
-                        }
-                    });
-                });
+                }
             });
         });
+    });
 }

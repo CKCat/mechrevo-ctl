@@ -304,7 +304,7 @@ mod win_sysinfo {
         }
     }
 
-    fn collect_display_adapters() -> Vec<String> {
+    pub fn collect_display_adapters() -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut adapters = Vec::new();
         let mut idx: u32 = 0;
@@ -585,13 +585,18 @@ mod win_sysinfo {
 }
 
 #[cfg(windows)]
-pub use win_sysinfo::collect_system_hardware_info;
+pub use win_sysinfo::{collect_display_adapters, collect_system_hardware_info};
 
 #[cfg(not(windows))]
 pub fn collect_system_hardware_info() -> Result<SystemHardwareInfo> {
     Err(crate::error::MechrevoError::HardwareInterface(
         "Windows hardware inventory collector is only supported on Windows".to_string(),
     ))
+}
+
+#[cfg(not(windows))]
+pub fn collect_display_adapters() -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(test)]

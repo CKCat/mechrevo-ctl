@@ -1,108 +1,124 @@
-//! Performance release profile cards component.
+//! Performance profile selector cards (no hardcoded wattage specs or fake action buttons).
 
 use std::sync::mpsc::Sender;
-use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, RichText, Stroke};
 
+use crate::gui::components::render_section_surface;
 use crate::gui::icons;
 use crate::gui::theme;
 use crate::gui::worker::IpcAction;
 
+struct ProfileCardMeta {
+    slug: &'static str,
+    title: &'static str,
+    shortcut: &'static str,
+    summary: &'static str,
+    accent: Color32,
+    active_bg: Color32,
+}
+
 fn render_profile_card(
     ui: &mut egui::Ui,
-    title: &str,
-    shortcut: &str,
-    specs: &[&str],
+    meta: &ProfileCardMeta,
     is_active: bool,
-    accent_color: Color32,
-    active_bg: Color32,
 ) -> bool {
-    let mut clicked = false;
-    let stroke = if is_active {
-        Stroke::new(2.0_f32, accent_color)
-    } else {
-        Stroke::new(1.0_f32, theme::BORDER_CARD)
-    };
+    let col_w = ui.available_width();
+    let card_id = ui.make_persistent_id(("profile_card", meta.slug));
+    let mut hovered = false;
+    let mut has_focus = false;
+    if let Some(prev_rect) = ui.ctx().memory(|m| m.data.get_temp::<egui::Rect>(card_id)) {
+        let probe = ui.interact(prev_rect, card_id.with("hover_probe"), egui::Sense::hover());
+        hovered = probe.hovered();
+    }
+
     let bg = if is_active {
-        active_bg
+        meta.active_bg
+    } else if hovered {
+        theme::BTN_HOVERED_BG
     } else {
         theme::BG_CARD_SUBTLE
     };
+    let stroke = if is_active {
+        Stroke::new(1.5_f32, meta.accent)
+    } else if hovered {
+        Stroke::new(1.0_f32, theme::BORDER_CONTROL)
+    } else {
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+    };
 
-    let frame = egui::Frame::none()
+    let card = egui::Frame::none()
         .fill(bg)
         .stroke(stroke)
         .rounding(theme::ROUNDING_CARD)
-        .inner_margin(theme::MARGIN_CARD);
-
-    let card = frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(title)
-                    .color(if is_active { accent_color } else { Color32::WHITE })
-                    .strong()
-                    .size(13.5),
-            );
-            ui.label(
-                RichText::new(shortcut)
-                    .color(theme::TEXT_MUTED)
-                    .size(11.0),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if is_active {
-                    icons::render_badge(
-                        ui,
-                        "生效中",
-                        accent_color,
-                        Color32::WHITE,
-                        Some(("check_badge", icons::SVG_CHECK)),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("切换")
-                            .color(theme::TEXT_SECONDARY)
-                            .size(11.0),
-                    );
-                }
-            });
-        });
-        ui.add_space(5.0);
-        for spec in specs {
+        .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+        .show(ui, |ui| {
+            ui.set_width((col_w - 30.0).max(120.0));
+            ui.set_min_height(74.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
-                icons::render_status_dot(ui, theme::TEXT_MUTED, 1.8);
                 ui.label(
-                    RichText::new(*spec)
-                        .color(Color32::from_rgb(160, 175, 195))
-                        .size(11.0),
+                    RichText::new(meta.title)
+                        .color(if is_active {
+                            meta.accent
+                        } else {
+                            theme::TEXT_PRIMARY
+                        })
+                        .strong()
+                        .size(14.0),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if is_active {
+                        icons::render_badge(
+                            ui,
+                            "当前",
+                            meta.accent,
+                            theme::TEXT_ON_ACCENT,
+                            Some(("prof_chk", icons::SVG_CHECK)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(meta.shortcut)
+                                .color(theme::TEXT_MUTED)
+                                .monospace()
+                                .size(11.0),
+                        );
+                    }
+                });
             });
-        }
-        ui.add_space(6.0);
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(meta.summary)
+                        .color(theme::TEXT_SECONDARY)
+                        .size(11.5),
+                )
+                .wrap(true),
+            );
+        });
 
-        let btn_label = if is_active { "当前模式已生效" } else { "点击切换此模式" };
-        let btn = egui::Button::new(
-            RichText::new(btn_label)
-                .color(if is_active { Color32::WHITE } else { Color32::from_rgb(203, 213, 225) })
-                .size(11.5),
-        )
-        .fill(if is_active { accent_color } else { theme::BTN_INACTIVE_BG })
-        .rounding(theme::ROUNDING_CONTROL);
+    let rect = card.response.rect;
+    ui.ctx().memory_mut(|m| m.data.insert_temp(card_id, rect));
 
-        if ui.add_sized([ui.available_width(), 24.0], btn).clicked() && !is_active {
-            clicked = true;
-        }
-    });
+    if is_active && ui.is_rect_visible(rect) {
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.top()),
+            egui::pos2(rect.right() - 8.0, rect.top() + 3.0),
+        );
+        ui.painter().rect_filled(bar, 1.5_f32, meta.accent);
+    }
 
-    // Make the entire card area clickable
-    let card_interact = ui.interact(card.response.rect, card.response.id.with("card_click"), egui::Sense::click());
-    if card_interact.hovered() && !is_active {
+    let interact = ui.interact(rect, card_id, egui::Sense::click());
+    has_focus |= interact.has_focus();
+    if has_focus && ui.is_rect_visible(rect) {
+        ui.painter().rect_stroke(
+            rect.expand(1.5),
+            theme::ROUNDING_CARD,
+            Stroke::new(1.5_f32, theme::ACCENT_TEXT),
+        );
+    }
+    if interact.hovered() && !is_active {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if card_interact.clicked() && !is_active {
-        clicked = true;
-    }
-
-    clicked
+    interact.clicked() && !is_active
 }
 
 pub fn render_profile_section(
@@ -110,84 +126,51 @@ pub fn render_profile_section(
     current_profile: &str,
     action_tx: &Sender<IpcAction>,
 ) {
-    egui::Frame::none()
-        .fill(theme::BG_CARD)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-        .rounding(theme::ROUNDING_CONTAINER)
-        .inner_margin(theme::MARGIN_CARD)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                icons::render_svg(ui, "speedometer", icons::SVG_SPEEDOMETER, Vec2::splat(15.0), theme::TEXT_SECONDARY);
-                ui.label(
-                    RichText::new("性能释放模式 (PERFORMANCE PROFILES)")
-                        .color(theme::TEXT_SECONDARY)
-                        .strong()
-                        .size(13.0),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("点击卡片或按键 [1-3] 极速切换")
-                            .color(theme::TEXT_MUTED)
-                            .size(11.0),
-                    );
-                });
-            });
-            ui.add_space(8.0);
+    let cards = [
+        ProfileCardMeta {
+            slug: "turbo",
+            title: "狂暴满血",
+            shortcut: "[1]",
+            summary: "全力释放处理器与显卡功耗上限，适合 3A 游戏与渲染场景。",
+            accent: theme::ACCENT_ORANGE,
+            active_bg: Color32::from_rgb(38, 30, 22),
+        },
+        ProfileCardMeta {
+            slug: "balanced",
+            title: "日常平衡",
+            shortcut: "[2]",
+            summary: "动态平衡性能、温控与风扇噪音，兼顾日常开发与轻度娱乐。",
+            accent: theme::ACCENT_CYAN,
+            active_bg: Color32::from_rgb(20, 36, 38),
+        },
+        ProfileCardMeta {
+            slug: "office",
+            title: "办公静音",
+            shortcut: "[3]",
+            summary: "降低功耗并促使独显深度休眠，优先保障续航与低噪体验。",
+            accent: theme::ACCENT_GREEN,
+            active_bg: Color32::from_rgb(18, 36, 30),
+        },
+    ];
 
+    render_section_surface(
+        ui,
+        "性能模式",
+        |ui| {
+            ui.label(
+                RichText::new("点击卡片或按数字键 1-3 切换")
+                    .color(theme::TEXT_MUTED)
+                    .size(11.0),
+            );
+        },
+        |ui| {
             ui.columns(3, |columns| {
-                // 1. Turbo
-                if render_profile_card(
-                    &mut columns[0],
-                    "狂暴满血 (Turbo)",
-                    "[1]",
-                    &[
-                        "CPU PL1 105W / PL2 135W",
-                        "GPU 140W 满血释放",
-                        "EPP: Performance 电竞策略",
-                        "EC M3T1 温控曲线接管",
-                    ],
-                    current_profile == "turbo",
-                    theme::ACCENT_RED,
-                    Color32::from_rgb(45, 22, 25),
-                ) {
-                    let _ = action_tx.send(IpcAction::SetProfile("turbo".to_string()));
-                }
-
-                // 2. Balanced
-                if render_profile_card(
-                    &mut columns[1],
-                    "日常平衡 (Balanced)",
-                    "[2]",
-                    &[
-                        "CPU PL1 75W / PL2 90W",
-                        "GPU 115W 基准释放",
-                        "EPP: Balance 均衡发热",
-                        "独显空载自然沉入 D3cold",
-                    ],
-                    current_profile == "balanced",
-                    theme::ACCENT_CYAN,
-                    Color32::from_rgb(18, 38, 48),
-                ) {
-                    let _ = action_tx.send(IpcAction::SetProfile("balanced".to_string()));
-                }
-
-                // 3. Office
-                if render_profile_card(
-                    &mut columns[2],
-                    "办公静音 (Office)",
-                    "[3]",
-                    &[
-                        "CPU PL1 45W / PL2 60W",
-                        "独显 PCIe RTD3 深度断电 0W",
-                        "EPP: Power 极致省电",
-                        "超长电池待机续航",
-                    ],
-                    current_profile == "office",
-                    theme::ACCENT_GREEN,
-                    Color32::from_rgb(16, 38, 30),
-                ) {
-                    let _ = action_tx.send(IpcAction::SetProfile("office".to_string()));
+                for (idx, meta) in cards.iter().enumerate() {
+                    if render_profile_card(&mut columns[idx], meta, current_profile == meta.slug) {
+                        let _ = action_tx.send(IpcAction::SetProfile(meta.slug.to_string()));
+                    }
                 }
             });
-        });
+        },
+    );
 }

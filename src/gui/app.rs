@@ -12,16 +12,16 @@ use crate::backend::{HardwareSwitchesState, MuxMode, SystemHardwareInfo};
 use crate::daemon::SystemInfoReport;
 
 use super::autostart::is_autostart_enabled;
-use super::components::battery::render_battery_section;
-use super::components::cooling::render_cooling_section;
+use super::components::battery::render_battery_row;
+use super::components::cooling::render_cooling_row;
 use super::components::display_color::render_display_color_tab;
 use super::components::general::render_general_tab;
-use super::components::keyboard::render_keyboard_section;
+use super::components::keyboard::render_keyboard_row;
 use super::components::profile_cards::render_profile_section;
 use super::components::status_bar::render_status_bar;
 use super::components::sysinfo::render_sysinfo_tab;
 use super::components::telemetry::{classify_cpu_temp, classify_gpu_temp, render_telemetry_section};
-use super::components::render_secondary_button;
+use super::components::{render_secondary_button, render_section_surface};
 use super::fonts::setup_custom_fonts;
 use super::icons;
 use super::theme;
@@ -831,28 +831,39 @@ impl eframe::App for MechrevoGuiApp {
                                         render_profile_section(ui, active_profile, &self.action_tx);
                                         ui.add_space(theme::SPACING_SECTION);
 
-                                        render_cooling_section(ui, is_boost, &self.action_tx);
-                                        ui.add_space(theme::SPACING_SECTION);
-
-                                        render_battery_section(
-                                            ui,
-                                            bat_pct,
-                                            bat_status,
-                                            bat_th,
-                                            &mut self.custom_battery_th,
-                                            &self.action_tx,
-                                        );
-                                        ui.add_space(theme::SPACING_SECTION);
-
-                                        render_keyboard_section(
-                                            ui,
-                                            kbd_br,
-                                            &mut self.custom_kbd_br,
-                                            &self.action_tx,
-                                        );
-                                        ui.add_space(theme::SPACING_SECTION);
-
                                         render_telemetry_section(ui, self.info.as_ref());
+                                        ui.add_space(theme::SPACING_SECTION);
+
+                                        render_section_surface(
+                                            ui,
+                                            "散热、供电与背光",
+                                            |_| {},
+                                            |ui| {
+                                                render_cooling_row(ui, is_boost, &self.action_tx);
+                                                ui.add_space(6.0);
+                                                ui.separator();
+                                                ui.add_space(6.0);
+
+                                                render_battery_row(
+                                                    ui,
+                                                    bat_pct,
+                                                    bat_status,
+                                                    bat_th,
+                                                    &mut self.custom_battery_th,
+                                                    &self.action_tx,
+                                                );
+                                                ui.add_space(6.0);
+                                                ui.separator();
+                                                ui.add_space(6.0);
+
+                                                render_keyboard_row(
+                                                    ui,
+                                                    kbd_br,
+                                                    &mut self.custom_kbd_br,
+                                                    &self.action_tx,
+                                                );
+                                            },
+                                        );
                                     }
                                     GuiTab::General => {
                                         render_general_tab(

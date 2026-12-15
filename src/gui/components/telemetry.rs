@@ -1,8 +1,9 @@
-//! Live telemetry dashboard component with 0-CLS fixed height and monospace alignment.
+//! Live hardware telemetry dashboard with large monospace primary readings (0-CLS).
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use crate::daemon::SystemInfoReport;
 
+use crate::gui::components::render_section_surface;
 use crate::gui::icons;
 use crate::gui::theme;
 
@@ -58,69 +59,102 @@ pub fn format_gpu_power(gpu_power_w: Option<f64>) -> String {
     }
 }
 
+fn temp_status_word(temp: Option<i32>, cool_word: &'static str) -> &'static str {
+    match temp {
+        Some(t) if t >= 80 => "高温",
+        Some(t) if t >= 65 => "温热",
+        Some(_) => cool_word,
+        None => "",
+    }
+}
+
 pub fn render_telemetry_section(
     ui: &mut egui::Ui,
     info_opt: Option<&SystemInfoReport>,
 ) {
-    egui::Frame::none()
-        .fill(theme::BG_CARD)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-        .rounding(theme::ROUNDING_CONTAINER)
-        .inner_margin(theme::MARGIN_CARD)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                icons::render_svg(ui, "activity", icons::SVG_ACTIVITY, Vec2::splat(15.0), theme::TEXT_SECONDARY);
+    render_section_surface(
+        ui,
+        "实时硬件仪表",
+        |ui| {
+            if let Some(info) = info_opt {
+                let mode_text = match info.active_profile.as_str() {
+                    "turbo" => "狂暴满血",
+                    "office" => "办公静音",
+                    _ => "日常平衡",
+                };
                 ui.label(
-                    RichText::new("实时硬件传感器与状态遥测 (LIVE TELEMETRY)")
-                        .color(theme::TEXT_SECONDARY)
-                        .strong()
-                        .size(13.0),
+                    RichText::new(format!("当前模式: {mode_text}"))
+                        .color(theme::TEXT_MUTED)
+                        .size(11.0),
                 );
-            });
-            ui.add_space(8.0);
-
+            }
+        },
+        |ui| {
             ui.columns(3, |columns| {
                 // 1. CPU Tile
                 egui::Frame::none()
                     .fill(theme::BG_CARD_SUBTLE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_CARD))
-                    .rounding(theme::ROUNDING_CONTROL)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .rounding(theme::ROUNDING_CARD)
                     .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                     .show(&mut columns[0], |ui| {
-                        ui.set_min_height(72.0);
+                        ui.set_width((ui.available_width()).max(100.0));
+                        ui.set_min_height(86.0);
                         ui.horizontal(|ui| {
-                            icons::render_svg(ui, "cpu", icons::SVG_CPU, Vec2::splat(13.0), theme::TEXT_MUTED);
-                            ui.label(RichText::new("中央处理器 (CPU)").color(theme::TEXT_MUTED).size(11.0));
+                            icons::render_svg(ui, "cpu_tile", icons::SVG_CPU, Vec2::splat(13.0), theme::TEXT_MUTED);
+                            ui.label(RichText::new("处理器 (CPU)").color(theme::TEXT_MUTED).size(11.0));
                         });
-                        ui.add_space(3.0);
+                        ui.add_space(4.0);
                         if let Some(info) = info_opt {
-                            let pl_str = format_cpu_pl(info.cpu_pl1_w, info.cpu_pl2_w);
-                            ui.label(RichText::new(pl_str).color(Color32::WHITE).strong().monospace().size(12.5));
-
-                            let (temp_str, temp_color) = classify_cpu_temp(info.cpu_temp_c);
-                            let epp = info.cpu_epp.as_deref().unwrap_or("balance");
+                            let (_, temp_color) = classify_cpu_temp(info.cpu_temp_c);
+                            let temp_num = info
+                                .cpu_temp_c
+                                .map(|t| format!("{t}°C"))
+                                .unwrap_or_else(|| "--°C".to_string());
+                            let word = temp_status_word(info.cpu_temp_c, "正常");
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("温度: {}", temp_str)).color(temp_color).monospace().size(11.0));
-                                ui.label(RichText::new(format!("EPP: {}", epp)).color(theme::TEXT_SECONDARY).size(11.0));
+                                ui.label(
+                                    RichText::new(temp_num)
+                                        .color(temp_color)
+                                        .monospace()
+                                        .strong()
+                                        .size(21.0),
+                                );
+                                if !word.is_empty() {
+                                    ui.label(RichText::new(word).color(temp_color).size(11.5));
+                                }
                             });
+                            ui.add_space(4.0);
+                            let pl_str = format_cpu_pl(info.cpu_pl1_w, info.cpu_pl2_w);
+                            let epp = info.cpu_epp.as_deref().unwrap_or("balance");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{pl_str} · {epp}"))
+                                        .color(theme::TEXT_SECONDARY)
+                                        .monospace()
+                                        .size(11.0),
+                                )
+                                .truncate(true),
+                            );
                         } else {
-                            ui.label(RichText::new("读取中...").color(theme::TEXT_MUTED));
+                            ui.label(RichText::new("读取中...").color(theme::TEXT_MUTED).size(13.0));
                         }
                     });
 
                 // 2. GPU Tile
                 egui::Frame::none()
                     .fill(theme::BG_CARD_SUBTLE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_CARD))
-                    .rounding(theme::ROUNDING_CONTROL)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .rounding(theme::ROUNDING_CARD)
                     .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                     .show(&mut columns[1], |ui| {
-                        ui.set_min_height(72.0);
+                        ui.set_width((ui.available_width()).max(100.0));
+                        ui.set_min_height(86.0);
                         let gpu_title = info_opt
                             .and_then(|i| i.gpu_name.as_deref())
-                            .unwrap_or("独立显卡 (NVIDIA dGPU)");
+                            .unwrap_or("独立显卡");
                         ui.horizontal(|ui| {
-                            icons::render_svg(ui, "gpu", icons::SVG_GPU, Vec2::splat(13.0), theme::TEXT_MUTED);
+                            icons::render_svg(ui, "gpu_tile", icons::SVG_GPU, Vec2::splat(13.0), theme::TEXT_MUTED);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(gpu_title)
@@ -128,62 +162,125 @@ pub fn render_telemetry_section(
                                         .size(11.0),
                                 )
                                 .truncate(true),
-                            );
+                            )
+                            .on_hover_text(gpu_title);
                         });
-                        ui.add_space(3.0);
+                        ui.add_space(4.0);
                         if let Some(info) = info_opt {
                             if info.gpu_d3cold {
                                 ui.horizontal(|ui| {
-                                    icons::render_status_dot(ui, theme::ACCENT_GREEN, 2.5);
-                                    ui.label(RichText::new("PCIe RTD3 深度休眠").color(theme::ACCENT_GREEN).strong().size(12.5));
+                                    icons::render_status_dot(ui, theme::ACCENT_GREEN, 3.0);
+                                    ui.label(
+                                        RichText::new("0W 休眠")
+                                            .color(theme::ACCENT_GREEN)
+                                            .monospace()
+                                            .strong()
+                                            .size(21.0),
+                                    );
                                 });
-                                ui.label(RichText::new("0W 功耗 · 零发热零耗电待机").color(theme::TEXT_SECONDARY).size(11.0));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("PCIe RTD3 深度断电待机")
+                                        .color(theme::TEXT_SECONDARY)
+                                        .size(11.0),
+                                );
                             } else {
+                                let (_, temp_color) = classify_gpu_temp(info.gpu_temp_c);
+                                let temp_num = info
+                                    .gpu_temp_c
+                                    .map(|t| format!("{t}°C"))
+                                    .unwrap_or_else(|| "--°C".to_string());
+                                let word = temp_status_word(info.gpu_temp_c, "清凉");
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(temp_num)
+                                            .color(temp_color)
+                                            .monospace()
+                                            .strong()
+                                            .size(21.0),
+                                    );
+                                    if !word.is_empty() {
+                                        ui.label(RichText::new(word).color(temp_color).size(11.5));
+                                    }
+                                });
+                                ui.add_space(4.0);
                                 let p_str = format_gpu_power(info.gpu_power_w);
-                                ui.label(RichText::new(p_str).color(Color32::WHITE).strong().monospace().size(12.5));
-
-                                let (temp_str, temp_color) = classify_gpu_temp(info.gpu_temp_c);
-                                ui.label(RichText::new(format!("核心温度: {}", temp_str)).color(temp_color).monospace().size(11.0));
+                                ui.label(
+                                    RichText::new(p_str)
+                                        .color(theme::TEXT_SECONDARY)
+                                        .monospace()
+                                        .size(11.0),
+                                );
                             }
                         } else {
-                            ui.label(RichText::new("读取中...").color(theme::TEXT_MUTED));
+                            ui.label(RichText::new("读取中...").color(theme::TEXT_MUTED).size(13.0));
                         }
                     });
 
-                // 3. Power / Fans Tile
+                // 3. Fans & Power Tile
                 egui::Frame::none()
                     .fill(theme::BG_CARD_SUBTLE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_CARD))
-                    .rounding(theme::ROUNDING_CONTROL)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .rounding(theme::ROUNDING_CARD)
                     .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                     .show(&mut columns[2], |ui| {
-                        ui.set_min_height(72.0);
+                        ui.set_width((ui.available_width()).max(100.0));
+                        ui.set_min_height(86.0);
                         ui.horizontal(|ui| {
-                            icons::render_svg(ui, "plug", icons::SVG_AC_PLUG, Vec2::splat(13.0), theme::TEXT_MUTED);
-                            ui.label(RichText::new("供电输入与双风扇").color(theme::TEXT_MUTED).size(11.0));
+                            icons::render_svg(ui, "fan_tile", icons::SVG_FAN, Vec2::splat(13.0), theme::TEXT_MUTED);
+                            ui.label(RichText::new("散热与供电").color(theme::TEXT_MUTED).size(11.0));
                         });
-                        ui.add_space(3.0);
+                        ui.add_space(4.0);
                         if let Some(info) = info_opt {
-                            if info.ac_online {
-                                ui.horizontal(|ui| {
-                                    icons::render_status_dot(ui, theme::ACCENT_GREEN, 2.5);
-                                    ui.label(RichText::new("原装适配器已连接").color(theme::ACCENT_GREEN).strong().size(12.5));
-                                });
+                            let is_boost = info.fan_boost == Some(true);
+                            let primary_rpm = match (info.fan1_rpm, info.fan2_rpm) {
+                                (Some(f1), Some(f2)) => format!("{f1} / {f2}"),
+                                (Some(f1), None) => format!("{f1}"),
+                                (None, Some(f2)) => format!("{f2}"),
+                                _ if is_boost => "100%".to_string(),
+                                _ => "自动".to_string(),
+                            };
+                            let rpm_color = if is_boost {
+                                theme::ACCENT_ORANGE
                             } else {
-                                ui.horizontal(|ui| {
-                                    icons::render_status_dot(ui, theme::ACCENT_ORANGE, 2.5);
-                                    ui.label(RichText::new("正在使用电池供电").color(theme::ACCENT_ORANGE).strong().size(12.5));
-                                });
-                            }
-
-                            let fan_str = format_fan_status(info.fan1_rpm, info.fan2_rpm, info.fan_boost);
-                            ui.label(RichText::new(fan_str).color(theme::ACCENT_CYAN).monospace().size(11.0));
+                                theme::ACCENT_TEXT
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(primary_rpm)
+                                        .color(rpm_color)
+                                        .monospace()
+                                        .strong()
+                                        .size(21.0),
+                                );
+                                if info.fan1_rpm.is_some() || info.fan2_rpm.is_some() {
+                                    ui.label(RichText::new("RPM").color(theme::TEXT_MUTED).size(11.0));
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let (dot, pwr) = if info.ac_online {
+                                    (theme::ACCENT_GREEN, "原装适配器供电")
+                                } else {
+                                    (theme::ACCENT_ORANGE, "正在使用电池")
+                                };
+                                icons::render_status_dot(ui, dot, 2.5);
+                                ui.label(RichText::new(pwr).color(theme::TEXT_SECONDARY).size(11.0));
+                                if is_boost {
+                                    ui.label(
+                                        RichText::new("· 强冷中")
+                                            .color(theme::ACCENT_ORANGE)
+                                            .size(11.0),
+                                    );
+                                }
+                            });
                         } else {
-                            ui.label(RichText::new("读取中...").color(theme::TEXT_MUTED));
+                            ui.label(RichText::new("读取中...").color(theme::TEXT_MUTED).size(13.0));
                         }
                     });
             });
-        });
+        },
+    );
 }
 
 #[cfg(test)]

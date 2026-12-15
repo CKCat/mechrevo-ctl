@@ -237,17 +237,33 @@ fn collect_phase2_state() -> IpcResult {
     }
 }
 
+pub(crate) fn merge_display_adapters(
+    info: &mut SystemHardwareInfo,
+    session_adapters: Vec<String>,
+) {
+    if info.gpus.is_empty() && !session_adapters.is_empty() {
+        info.gpus = session_adapters;
+    }
+}
+
 fn fetch_detailed_sysinfo() -> Result<SystemHardwareInfo, String> {
     if let Ok(resp) = send_ipc_payload(&IpcRequest::GetDetailedSysInfo) {
         if resp.success {
             if let Some(ref json) = resp.message {
-                if let Ok(info) = serde_json::from_str::<SystemHardwareInfo>(json) {
+                if let Ok(mut info) = serde_json::from_str::<SystemHardwareInfo>(json) {
+                    if info.gpus.is_empty() {
+                        merge_display_adapters(&mut info, sysinfo::collect_display_adapters());
+                    }
                     return Ok(info);
                 }
             }
         }
     }
-    sysinfo::collect_system_hardware_info().map_err(|e| e.to_string())
+    let mut info = sysinfo::collect_system_hardware_info().map_err(|e| e.to_string())?;
+    if info.gpus.is_empty() {
+        merge_display_adapters(&mut info, sysinfo::collect_display_adapters());
+    }
+    Ok(info)
 }
 
 fn collect_color_state() -> IpcResult {
@@ -635,5 +651,43 @@ mod tests {
         assert_eq!(info.battery_threshold, Some(80));
         assert_eq!(info.keyboard_brightness, Some(50));
         assert_eq!(info.fan_boost, Some(false));
+    }
+
+    #[test]
+    fn test_merge_display_adapters_fills_empty_session0_list() {
+        let mut info = SystemHardwareInfo {
+            cpu: crate::backend::CpuHardwareInfo {
+                name: "i7-14650HX".to_string(),
+                base_mhz: Some(2200),
+                physical_cores: 16,
+                logical_processors: 24,
+            },
+            gpus: Vec::new(),
+            gpu_core_clock_mhz: Some(570),
+            gpu_mem_clock_mhz: Some(810),
+            ram_total_bytes: 64 * 1024 * 1024 * 1024,
+            ram_used_bytes: 32 * 1024 * 1024 * 1024,
+            ram_load_percent: 50,
+            disks: Vec::new(),
+        };
+
+        merge_display_adapters(
+            &mut info,
+            vec![
+                "NVIDIA GeForce RTX 4060 Laptop GPU".to_string(),
+                "Intel(R) UHD Graphics".to_string(),
+            ],
+        );
+        assert_eq!(
+            info.gpus,
+            vec![
+                "NVIDIA GeForce RTX 4060 Laptop GPU",
+                "Intel(R) UHD Graphics"
+            ]
+        );
+
+        // Existing non-empty Session 0 list must not be overwritten.
+        merge_display_adapters(&mut info, vec!["Should Not Overwrite".to_string()]);
+        assert_eq!(info.gpus.len(), 2);
     }
 }

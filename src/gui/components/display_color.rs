@@ -1,4 +1,4 @@
-//! Display color enhancement sliders, presets, vector preview bar, and WCS ICC calibration UI.
+//! Display color enhancement sliders, smooth 256-step calibration preview bar, and WCS ICC UI.
 
 use std::sync::mpsc::Sender;
 
@@ -8,7 +8,10 @@ use crate::backend::windows::color::{
     ColorPreset, DisplayColorSettings, IccProfileEntry, build_saturation_matrix,
     kelvin_to_rgb_gains,
 };
-use crate::gui::components::render_pill_button;
+use crate::gui::components::{
+    render_pill_button, render_primary_button, render_secondary_button, render_section_surface,
+    render_toggle_switch,
+};
 use crate::gui::icons;
 use crate::gui::theme;
 use crate::gui::worker::IpcAction;
@@ -39,48 +42,36 @@ fn render_enhancement_card(
     action_tx: &Sender<IpcAction>,
 ) {
     let mut dirty = false;
+    let mut reset_clicked = false;
+    let mut toggle_clicked = false;
+    let initial_enabled = settings.enabled;
 
-    egui::Frame::none()
-        .fill(theme::BG_CARD)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-        .rounding(theme::ROUNDING_CONTAINER)
-        .inner_margin(theme::MARGIN_CARD)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                icons::render_svg(
-                    ui,
-                    "color_enhance",
-                    icons::SVG_ACTIVITY,
-                    Vec2::splat(15.0),
-                    theme::ACCENT_CYAN,
-                );
-                ui.label(
-                    RichText::new("显示色彩增强 (DISPLAY COLOR ENHANCEMENT)")
-                        .color(theme::TEXT_SECONDARY)
-                        .strong()
-                        .size(13.0),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("恢复默认").clicked() {
-                        settings.apply_preset(ColorPreset::Standard);
-                        dirty = true;
-                    }
-                    ui.add_space(6.0);
-                    let mut enabled = settings.enabled;
-                    if ui.checkbox(&mut enabled, "启用色彩增强").changed() {
-                        settings.enabled = enabled;
-                        dirty = true;
-                    }
-                });
-            });
+    render_section_surface(
+        ui,
+        "显示色彩增强",
+        |ui| {
+            if render_secondary_button(ui, "恢复默认").clicked() {
+                reset_clicked = true;
+            }
             ui.add_space(8.0);
-
+            if render_toggle_switch(ui, initial_enabled, true).clicked() {
+                toggle_clicked = true;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("启用增强")
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.0),
+            );
+        },
+        |ui| {
             // Preset chips
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 ui.label(
-                    RichText::new("场景模式:")
-                        .color(theme::TEXT_PRIMARY)
-                        .size(12.5),
+                    RichText::new("场景预设")
+                        .color(theme::TEXT_SECONDARY)
+                        .size(12.0),
                 );
                 for preset in [
                     ColorPreset::Standard,
@@ -102,29 +93,33 @@ fn render_enhancement_card(
                 if settings.preset == ColorPreset::Custom {
                     icons::render_badge(
                         ui,
-                        "自定义参数",
-                        Color32::from_rgb(20, 46, 62),
-                        theme::ACCENT_CYAN,
+                        "自定义",
+                        Color32::from_rgb(20, 44, 46),
+                        theme::ACCENT_TEXT,
                         None,
                     );
                 }
             });
             ui.add_space(10.0);
 
-            // Live simulated color strip preview (pure vector, zero image bloat)
+            // Smooth 256-step spectrum + grayscale calibration strip
             render_color_preview_bar(ui, settings);
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // 7 parameter sliders
+            // 7 responsive full-column sliders
             let mut slider_changed = false;
             ui.columns(2, |cols| {
+                let col_w0 = cols[0].available_width();
+                let slider_w0 = (col_w0 - 148.0).clamp(110.0, 260.0);
                 cols[0].vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     slider_changed |= labeled_int_slider(
                         ui,
                         "亮度",
                         &mut settings.brightness,
                         -50..=50,
                         "",
+                        slider_w0,
                     );
                     slider_changed |= labeled_u32_slider(
                         ui,
@@ -132,24 +127,30 @@ fn render_enhancement_card(
                         &mut settings.color_temp_k,
                         3500..=10000,
                         " K",
+                        slider_w0,
                     );
                     slider_changed |= labeled_u32_slider(
                         ui,
-                        "颜色饱和度",
+                        "饱和度",
                         &mut settings.saturation_percent,
                         0..=200,
                         "%",
+                        slider_w0,
                     );
-                    slider_changed |= labeled_gamma_slider(ui, &mut settings.gamma);
+                    slider_changed |= labeled_gamma_slider(ui, &mut settings.gamma, slider_w0);
                 });
 
+                let col_w1 = cols[1].available_width();
+                let slider_w1 = (col_w1 - 148.0).clamp(110.0, 260.0);
                 cols[1].vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     slider_changed |= labeled_u32_slider(
                         ui,
                         "红色增益",
                         &mut settings.red_percent,
                         50..=150,
                         "%",
+                        slider_w1,
                     );
                     slider_changed |= labeled_u32_slider(
                         ui,
@@ -157,6 +158,7 @@ fn render_enhancement_card(
                         &mut settings.green_percent,
                         50..=150,
                         "%",
+                        slider_w1,
                     );
                     slider_changed |= labeled_u32_slider(
                         ui,
@@ -164,13 +166,15 @@ fn render_enhancement_card(
                         &mut settings.blue_percent,
                         50..=150,
                         "%",
+                        slider_w1,
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new("注：色彩增强通过硬件 16-bit Gamma LUT 与 DWM 色彩矩阵实时生效，不修改文件，点击「恢复默认」可随时还原。")
+                        RichText::new("实时调节屏幕色温、伽马与饱和度，不修改磁盘校色文件。")
                             .color(theme::TEXT_MUTED)
-                            .size(10.5),
-                    );
+                            .size(11.0),
+                    )
+                    .on_hover_text("底层通过 16-bit Gamma LUT 与 DWM 色彩矩阵实时生效。");
                 });
             });
 
@@ -179,7 +183,16 @@ fn render_enhancement_card(
                 settings.preset = ColorPreset::Custom;
                 dirty = true;
             }
-        });
+        },
+    );
+
+    if reset_clicked {
+        settings.apply_preset(ColorPreset::Standard);
+        dirty = true;
+    } else if toggle_clicked {
+        settings.enabled = !settings.enabled;
+        dirty = true;
+    }
 
     if dirty {
         let _ = action_tx.send(IpcAction::ApplyDisplayColor(settings.clamped()));
@@ -192,14 +205,29 @@ fn labeled_int_slider(
     val: &mut i32,
     range: std::ops::RangeInclusive<i32>,
     suffix: &str,
+    slider_width: f32,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new(label).size(12.0)));
-        let resp = ui.add(egui::Slider::new(val, range).suffix(suffix).clamp_to_range(true));
-        if resp.changed() {
-            changed = true;
-        }
+        ui.add_sized(
+            [68.0, 20.0],
+            egui::Label::new(
+                RichText::new(label)
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.0),
+            ),
+        );
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = slider_width;
+            let resp = ui.add(
+                egui::Slider::new(val, range)
+                    .suffix(suffix)
+                    .clamp_to_range(true),
+            );
+            if resp.changed() {
+                changed = true;
+            }
+        });
     });
     changed
 }
@@ -210,31 +238,56 @@ fn labeled_u32_slider(
     val: &mut u32,
     range: std::ops::RangeInclusive<u32>,
     suffix: &str,
+    slider_width: f32,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new(label).size(12.0)));
-        let resp = ui.add(egui::Slider::new(val, range).suffix(suffix).clamp_to_range(true));
-        if resp.changed() {
-            changed = true;
-        }
+        ui.add_sized(
+            [68.0, 20.0],
+            egui::Label::new(
+                RichText::new(label)
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.0),
+            ),
+        );
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = slider_width;
+            let resp = ui.add(
+                egui::Slider::new(val, range)
+                    .suffix(suffix)
+                    .clamp_to_range(true),
+            );
+            if resp.changed() {
+                changed = true;
+            }
+        });
     });
     changed
 }
 
-fn labeled_gamma_slider(ui: &mut egui::Ui, gamma: &mut f32) -> bool {
+fn labeled_gamma_slider(ui: &mut egui::Ui, gamma: &mut f32, slider_width: f32) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.add_sized([76.0, 20.0], egui::Label::new(RichText::new("伽马").size(12.0)));
-        let resp = ui.add(
-            egui::Slider::new(gamma, 0.50..=2.50)
-                .fixed_decimals(2)
-                .step_by(0.05)
-                .clamp_to_range(true),
+        ui.add_sized(
+            [68.0, 20.0],
+            egui::Label::new(
+                RichText::new("伽马")
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.0),
+            ),
         );
-        if resp.changed() {
-            changed = true;
-        }
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = slider_width;
+            let resp = ui.add(
+                egui::Slider::new(gamma, 0.50..=2.50)
+                    .fixed_decimals(2)
+                    .step_by(0.05)
+                    .clamp_to_range(true),
+            );
+            if resp.changed() {
+                changed = true;
+            }
+        });
     });
     changed
 }
@@ -288,12 +341,12 @@ fn preview_color(base: (f32, f32, f32), s: &DisplayColorSettings) -> Color32 {
 
 fn render_color_preview_bar(ui: &mut egui::Ui, settings: &DisplayColorSettings) {
     let width = ui.available_width().max(200.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), egui::Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
 
-    const STEPS: usize = 48;
+    const STEPS: usize = 256;
     let step_w = rect.width() / (STEPS as f32);
     let painter = ui.painter();
     for i in 0..STEPS {
@@ -309,14 +362,14 @@ fn render_color_preview_bar(ui: &mut egui::Ui, settings: &DisplayColorSettings) 
         let x0 = rect.left() + (i as f32) * step_w;
         let seg = egui::Rect::from_min_max(
             egui::pos2(x0, rect.top()),
-            egui::pos2((x0 + step_w + 0.5).min(rect.right()), rect.bottom()),
+            egui::pos2((x0 + step_w + 0.6).min(rect.right()), rect.bottom()),
         );
         painter.rect_filled(seg, 0.0, color);
     }
     painter.rect_stroke(
         rect,
         theme::ROUNDING_CONTROL,
-        Stroke::new(1.0_f32, theme::BORDER_CARD),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
     );
 }
 
@@ -327,47 +380,20 @@ fn render_icc_card(
     selected_icc_idx: &mut usize,
     action_tx: &Sender<IpcAction>,
 ) {
-    egui::Frame::none()
-        .fill(theme::BG_CARD)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-        .rounding(theme::ROUNDING_CONTAINER)
-        .inner_margin(theme::MARGIN_CARD)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("屏幕 ICC 色彩校正 (WCS ICC PROFILE)")
-                        .color(theme::TEXT_SECONDARY)
-                        .strong()
-                        .size(13.0),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if render_pill_button(ui, "重新扫描", false, theme::ACCENT_CYAN) {
-                        let _ = action_tx.send(IpcAction::FetchColorState);
-                    }
-                    ui.add_space(6.0);
-                    let badge = active_icc.unwrap_or("系统默认 (未指定)");
-                    icons::render_badge(
-                        ui,
-                        badge,
-                        if active_icc.is_some() {
-                            Color32::from_rgb(20, 83, 45)
-                        } else {
-                            theme::BTN_INACTIVE_BG
-                        },
-                        if active_icc.is_some() {
-                            Color32::from_rgb(187, 247, 208)
-                        } else {
-                            theme::TEXT_SECONDARY
-                        },
-                        None,
-                    );
-                });
-            });
-            ui.add_space(8.0);
-
+    render_section_surface(
+        ui,
+        "屏幕 ICC 校色",
+        |ui| {
+            let (badge, bg, fg) = match active_icc {
+                Some(name) => (name, theme::ACCENT_CYAN, theme::TEXT_ON_ACCENT),
+                None => ("系统默认", theme::BTN_INACTIVE_BG, theme::TEXT_SECONDARY),
+            };
+            icons::render_badge(ui, badge, bg, fg, None);
+        },
+        |ui| {
             if icc_profiles.is_empty() {
                 ui.label(
-                    RichText::new("未在备份目录 (C:\\ProgramData\\mechrevo\\oem_backup\\ICCProfile) 或 Windows 颜色库中发现非空 .icm/.icc 文件。")
+                    RichText::new("未在默认备份目录或 Windows 颜色库中发现非空 .icm / .icc 文件。")
                         .color(theme::TEXT_MUTED)
                         .size(11.5),
                 );
@@ -381,36 +407,46 @@ fn render_icc_card(
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("选择校色文件:")
-                        .color(theme::TEXT_PRIMARY)
-                        .size(12.5),
+                    RichText::new("配置文件")
+                        .color(theme::TEXT_SECONDARY)
+                        .size(12.0),
                 );
                 egui::ComboBox::from_id_source("icc_profile_selector")
                     .selected_text(&selected.name)
                     .width(260.0)
                     .show_ui(ui, |ui| {
                         for (idx, item) in icc_profiles.iter().enumerate() {
-                            let label = format!("{} ({:.1} KB)", item.name, item.size_bytes as f64 / 1024.0);
+                            let label = format!(
+                                "{} ({:.1} KB)",
+                                item.name,
+                                item.size_bytes as f64 / 1024.0
+                            );
                             if ui.selectable_label(*selected_icc_idx == idx, label).clicked() {
                                 *selected_icc_idx = idx;
                             }
                         }
                     });
 
-                if ui.button("应用校色文件").clicked() {
+                if render_primary_button(ui, "应用校色").clicked() {
                     let _ = action_tx.send(IpcAction::ApplyIccProfile(selected.path.clone()));
                 }
                 if let Some(active_name) = active_icc {
-                    if ui.button("移除当前校色").clicked() {
-                        let _ = action_tx.send(IpcAction::ClearIccProfile(active_name.to_string()));
+                    if render_secondary_button(ui, "移除校色").clicked() {
+                        let _ =
+                            action_tx.send(IpcAction::ClearIccProfile(active_name.to_string()));
                     }
                 }
             });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("文件来源: {}", selected.path))
-                    .color(theme::TEXT_MUTED)
-                    .size(11.0),
-            );
-        });
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("来源路径: {}", selected.path))
+                        .color(theme::TEXT_MUTED)
+                        .size(11.0),
+                )
+                .truncate(true),
+            )
+            .on_hover_text(&selected.path);
+        },
+    );
 }
