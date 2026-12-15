@@ -241,7 +241,230 @@ fn run_daemon() -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn run_daemon() -> std::io::Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaemonControlEvent {
+    PowerStatusChanged,
+    SystemResumed,
+    Shutdown,
+}
+
+#[cfg(windows)]
+fn dispatch_daemon_event(
+    daemon: &mut mechrevo::daemon::MechrevoDaemon,
+    event: DaemonControlEvent,
+) -> bool {
+    match event {
+        DaemonControlEvent::PowerStatusChanged => {
+            daemon.evaluate_ac_state();
+            true
+        }
+        DaemonControlEvent::SystemResumed => {
+            tracing::info!("System resumed -> triggering reload_profile self-healing");
+            let _ = daemon.handle_ipc_request(r#"{"action":"reload_profile"}"#);
+            true
+        }
+        DaemonControlEvent::Shutdown => false,
+    }
+}
+
+#[cfg(windows)]
+mod win_service {
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    use mechrevo::backend::windows::power::is_gcu_bridge_running;
+    use mechrevo::backend::windows::WindowsBackend;
+    use mechrevo::daemon::{default_state_file_path, MechrevoDaemon};
+    use mechrevo::ipc::{windows::run_pipe_server, DEFAULT_IPC_ENDPOINT};
+    use windows_service::define_windows_service;
+    use windows_service::service::{
+        PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
+        ServiceStatus, ServiceType,
+    };
+    use windows_service::service_control_handler::{
+        self, ServiceControlHandlerResult, ServiceStatusHandle,
+    };
+    use windows_service::service_dispatcher;
+
+    use super::{dispatch_daemon_event, DaemonControlEvent};
+
+    pub const SERVICE_NAME: &str = "MechrevoCtld";
+    pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
+
+    define_windows_service!(ffi_service_main, service_main);
+
+    pub fn start_dispatcher() -> windows_service::Result<()> {
+        service_dispatcher::start(SERVICE_NAME, ffi_service_main)
+    }
+
+    fn update_status(
+        handle: &ServiceStatusHandle,
+        current_state: ServiceState,
+        controls_accepted: ServiceControlAccept,
+        exit_code: ServiceExitCode,
+        wait_hint: Duration,
+    ) {
+        let status = ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state,
+            controls_accepted,
+            exit_code,
+            checkpoint: 0,
+            wait_hint,
+            process_id: None,
+        };
+        if let Err(e) = handle.set_service_status(status) {
+            tracing::warn!("Failed to update SCM service status: {}", e);
+        }
+    }
+
+    fn service_main(_arguments: Vec<OsString>) {
+        if let Err(e) = run_service() {
+            tracing::error!("Windows service exited with error: {}", e);
+        }
+    }
+
+    fn run_service() -> windows_service::Result<()> {
+        let running = Arc::new(AtomicBool::new(true));
+        let (event_tx, event_rx) = mpsc::channel::<DaemonControlEvent>();
+
+        let handler_running = running.clone();
+        let handler_tx = event_tx.clone();
+        let status_handle = service_control_handler::register(SERVICE_NAME, move |control_event| {
+            match control_event {
+                ServiceControl::Stop | ServiceControl::Shutdown => {
+                    handler_running.store(false, Ordering::SeqCst);
+                    let _ = handler_tx.send(DaemonControlEvent::Shutdown);
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::PowerEvent(power_event) => match power_event {
+                    PowerEventParam::PowerStatusChange => {
+                        let _ = handler_tx.send(DaemonControlEvent::PowerStatusChanged);
+                        ServiceControlHandlerResult::NoError
+                    }
+                    PowerEventParam::ResumeAutomatic | PowerEventParam::ResumeSuspend => {
+                        let _ = handler_tx.send(DaemonControlEvent::SystemResumed);
+                        ServiceControlHandlerResult::NoError
+                    }
+                    _ => ServiceControlHandlerResult::NoError,
+                },
+                ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                _ => ServiceControlHandlerResult::NotImplemented,
+            }
+        })?;
+
+        update_status(
+            &status_handle,
+            ServiceState::StartPending,
+            ServiceControlAccept::empty(),
+            ServiceExitCode::NO_ERROR,
+            Duration::from_secs(5),
+        );
+
+        if is_gcu_bridge_running() {
+            tracing::error!(
+                "检测到官方服务 GCUBridge 正在运行。为防止双服务并发写 EC，MechrevoCtld 服务已拒绝启动。"
+            );
+            update_status(
+                &status_handle,
+                ServiceState::Stopped,
+                ServiceControlAccept::empty(),
+                ServiceExitCode::ServiceSpecific(1),
+                Duration::default(),
+            );
+            return Ok(());
+        }
+
+        let backend = match WindowsBackend::open() {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!("Failed to open Windows hardware backend: {}", e);
+                update_status(
+                    &status_handle,
+                    ServiceState::Stopped,
+                    ServiceControlAccept::empty(),
+                    ServiceExitCode::ServiceSpecific(2),
+                    Duration::default(),
+                );
+                return Ok(());
+            }
+        };
+
+        let daemon = Arc::new(Mutex::new(MechrevoDaemon::with_backend(
+            Box::new(backend),
+            DEFAULT_IPC_ENDPOINT,
+            Some(default_state_file_path()),
+        )));
+        {
+            let mut d = daemon
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            d.evaluate_ac_state();
+        }
+
+        let event_daemon = daemon.clone();
+        let event_running = running.clone();
+        let event_thread = std::thread::spawn(move || {
+            while event_running.load(Ordering::SeqCst) {
+                match event_rx.recv_timeout(Duration::from_secs(60)) {
+                    Ok(ev) => {
+                        let mut d = event_daemon
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !dispatch_daemon_event(&mut d, ev) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let mut d = event_daemon
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        d.evaluate_ac_state();
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
+        update_status(
+            &status_handle,
+            ServiceState::Running,
+            ServiceControlAccept::STOP
+                | ServiceControlAccept::SHUTDOWN
+                | ServiceControlAccept::POWER_EVENT,
+            ServiceExitCode::NO_ERROR,
+            Duration::default(),
+        );
+        tracing::info!("MECHREVO Windows Service running (event-driven PowerEvent engine).");
+
+        let pipe_res = run_pipe_server(DEFAULT_IPC_ENDPOINT, daemon, running.clone());
+        running.store(false, Ordering::SeqCst);
+        let _ = event_tx.send(DaemonControlEvent::Shutdown);
+        let _ = event_thread.join();
+
+        let exit_code = match pipe_res {
+            Ok(()) => ServiceExitCode::NO_ERROR,
+            Err(e) => {
+                tracing::error!("Named Pipe server exited with error: {}", e);
+                ServiceExitCode::ServiceSpecific(3)
+            }
+        };
+        update_status(
+            &status_handle,
+            ServiceState::Stopped,
+            ServiceControlAccept::empty(),
+            exit_code,
+            Duration::default(),
+        );
+        tracing::info!("MECHREVO Windows Service stopped.");
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn run_console_daemon() -> std::io::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -301,12 +524,34 @@ fn run_daemon() -> std::io::Result<()> {
         }
     });
 
-    tracing::info!("MECHREVO Windows control daemon running.");
+    tracing::info!("MECHREVO Windows control daemon running in console mode.");
     let server_res = run_pipe_server(DEFAULT_IPC_ENDPOINT, daemon, running.clone());
     running.store(false, Ordering::SeqCst);
     let _ = monitor_handle.join();
     tracing::info!("MECHREVO control daemon stopped.");
     server_res
+}
+
+#[cfg(windows)]
+fn run_daemon() -> std::io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--console") {
+        return run_console_daemon();
+    }
+    if args.iter().any(|a| a == "--service") {
+        return win_service::start_dispatcher().map_err(std::io::Error::other);
+    }
+
+    match win_service::start_dispatcher() {
+        Ok(()) => Ok(()),
+        Err(windows_service::Error::Winapi(ref io_err))
+            if io_err.raw_os_error()
+                == Some(win_service::ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) =>
+        {
+            run_console_daemon()
+        }
+        Err(err) => Err(std::io::Error::other(err)),
+    }
 }
 
 #[cfg(all(not(unix), not(windows)))]
@@ -327,4 +572,56 @@ fn main() -> std::io::Result<()> {
         .init();
 
     run_daemon()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use mechrevo::daemon::{MechrevoDaemon, AC_ONLINE_NODE};
+    use mechrevo::hal::SysfsContext;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_dispatch_daemon_event_power_and_resume() {
+        let dir = tempdir().unwrap();
+        let ctx = SysfsContext::with_root(dir.path());
+
+        let ac_node = ctx.resolve(AC_ONLINE_NODE);
+        std::fs::create_dir_all(ac_node.parent().unwrap()).unwrap();
+        std::fs::write(&ac_node, "1\n").unwrap();
+
+        let bat_base = ctx.resolve("/sys/class/power_supply/BAT0");
+        std::fs::create_dir_all(&bat_base).unwrap();
+        std::fs::write(bat_base.join("capacity"), "80\n").unwrap();
+        std::fs::write(bat_base.join("status"), "Charging\n").unwrap();
+        std::fs::write(bat_base.join("charge_control_end_threshold"), "100\n").unwrap();
+
+        let mut daemon = MechrevoDaemon::new(ctx.clone(), None);
+        assert!(dispatch_daemon_event(&mut daemon, DaemonControlEvent::PowerStatusChanged));
+        assert_eq!(daemon.last_active_profile, "balanced");
+
+        // Configure 80% battery limit & turbo lock while on AC
+        daemon.handle_ipc_request(r#"{"action":"battery","threshold":80}"#);
+        daemon.handle_ipc_request(r#"{"action":"profile","mode":"turbo"}"#);
+        assert_eq!(daemon.last_active_profile, "turbo");
+
+        // Simulate AC unplugged -> PowerStatusChanged must switch to office
+        std::fs::write(&ac_node, "0\n").unwrap();
+        assert!(dispatch_daemon_event(&mut daemon, DaemonControlEvent::PowerStatusChanged));
+        assert_eq!(daemon.last_active_profile, "office");
+
+        // Simulate volatile EC reset during suspend + wake on battery -> SystemResumed must force office & re-arm 80%
+        std::fs::write(bat_base.join("charge_control_end_threshold"), "100\n").unwrap();
+        assert!(dispatch_daemon_event(&mut daemon, DaemonControlEvent::SystemResumed));
+        assert_eq!(daemon.last_active_profile, "office");
+        assert_eq!(
+            std::fs::read_to_string(bat_base.join("charge_control_end_threshold"))
+                .unwrap()
+                .trim(),
+            "80"
+        );
+
+        // Shutdown returns false
+        assert!(!dispatch_daemon_event(&mut daemon, DaemonControlEvent::Shutdown));
+    }
 }
