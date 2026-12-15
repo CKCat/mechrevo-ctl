@@ -8,7 +8,7 @@ pub const IOCTL_GPD_ACPI_SMAPCTABLE: u32 = 0x9C40_A500;
 
 pub const UNIWILL_NVRAM_NAME: &str = "UniWillVariable";
 pub const UNIWILL_NVRAM_GUID: &str = "{9f33f85c-13ca-4fd1-9c4a-96217722c593}";
-pub const NVRAM_EXPECTED_SIZE: usize = 188;
+pub const NVRAM_EXPECTED_SIZE: usize = 180;
 
 pub const EC_ADDR_CPU_FAN_RPM_HI: u16 = 0x0464;
 pub const EC_ADDR_CPU_FAN_RPM_LO: u16 = 0x0465;
@@ -338,6 +338,7 @@ pub struct NvramSummary {
     pub oem_display_mode: OemDisplayMode,
     pub fn_key_status_aligned: u8,
     pub fn_key_status_packed: u8,
+    pub audio_codec_id: u32,
 }
 
 impl NvramSummary {
@@ -348,6 +349,7 @@ impl NvramSummary {
         }
         let oem_board_ssid = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let support_byte = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let audio_codec_id = u32::from_le_bytes([bytes[104], bytes[105], bytes[106], bytes[107]]);
         Some(Self {
             oem_board_ssid,
             support_byte,
@@ -366,6 +368,7 @@ impl NvramSummary {
             oem_display_mode: OemDisplayMode::from_intel_byte(bytes[98]),
             fn_key_status_aligned: bytes[103],
             fn_key_status_packed: bytes[102],
+            audio_codec_id,
         })
     }
 }
@@ -885,13 +888,14 @@ mod win_hw {
                     );
                     let _ = writeln!(
                         out,
-                        "    PowerMode={} | BatLim={} | ChargeMax={} | ChargeMin={} | ApExist={} | ApUse={}",
+                        "    PowerMode={} | BatLim={} | ChargeMax={} | ChargeMin={} | ApExist={} | ApUse={} | AudioCodecID=0x{:08X}",
                         s.power_mode,
                         s.battery_limitation,
                         s.charge_max_limit,
                         s.charge_min_limit,
                         s.ap_exist_flag,
-                        s.ap_use_flag
+                        s.ap_use_flag,
+                        s.audio_codec_id
                     );
                 }
                 let _ = writeln!(out, "    UniWillVariable Hex Dump:");
@@ -1059,14 +1063,16 @@ mod tests {
         raw[98] = 4; // OemDisplayMode (IntelHybrid)
         raw[102] = 0;
         raw[103] = 1; // FnKeyStatus (aligned)
+        raw[104..108].copy_from_slice(&0x14F1_1F87u32.to_le_bytes());
 
-        let summary = NvramSummary::decode_sequential(&raw).expect("valid 188B NVRAM buffer");
+        let summary = NvramSummary::decode_sequential(&raw).expect("valid 180B NVRAM buffer");
         assert_eq!(summary.oem_board_ssid, 0x142C_1D05);
         assert_eq!(summary.support_byte, 0x1234);
         assert_eq!(summary.project_id, 16);
         assert_eq!(summary.ap_version_check, 23);
         assert_eq!(summary.oem_display_mode, OemDisplayMode::IntelHybrid);
         assert_eq!(summary.fn_key_status_aligned, 1);
+        assert_eq!(summary.audio_codec_id, 0x14F1_1F87);
 
         let dump = format_hex_dump(&raw[..20]);
         assert!(dump.contains("0x0000:"), "dump must contain 0x0000 offset: {dump}");

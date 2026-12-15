@@ -1,5 +1,6 @@
 //! MECHREVO Linux Control Center library.
 
+pub mod backend;
 pub mod config;
 pub mod core;
 pub mod daemon;

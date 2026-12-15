@@ -91,6 +91,21 @@ impl NvidiaSmiDriver {
         false
     }
 
+    fn new_command(&self) -> Command {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = Command::new(&self.binary_path);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new(&self.binary_path)
+        }
+    }
+
     /// Checks if nvidia-smi command is present and responsive.
     pub fn is_available(&self) -> bool {
         // If GPU is in PCIe RTD3 D3cold, consider available without waking up
@@ -98,7 +113,7 @@ impl NvidiaSmiDriver {
             return true;
         }
 
-        Command::new(&self.binary_path)
+        self.new_command()
             .arg("-L")
             .output()
             .map(|out| out.status.success())
@@ -140,7 +155,8 @@ impl NvidiaSmiDriver {
             });
         }
 
-        let output = Command::new(&self.binary_path)
+        let output = self
+            .new_command()
             .args([
                 "--query-gpu=name,enforced.power.limit,power.limit,power.default_limit,power.max_limit,temperature.gpu",
                 "--format=csv,noheader,nounits",
@@ -163,6 +179,14 @@ impl NvidiaSmiDriver {
             MechrevoError::HardwareInterface("Empty nvidia-smi output".to_string())
         })?;
 
+        Self::parse_gpu_csv_line(first_line, || self.is_dynamic_boost_active())
+    }
+
+    /// Parses a single CSV line returned by `nvidia-smi --format=csv,noheader,nounits`.
+    pub(crate) fn parse_gpu_csv_line(
+        first_line: &str,
+        db_active_fn: impl FnOnce() -> bool,
+    ) -> Result<GpuInfo> {
         let parts: Vec<&str> = first_line.split(',').map(|s| s.trim()).collect();
         if parts.len() < 6 {
             return Err(MechrevoError::HardwareInterface(format!(
@@ -185,7 +209,10 @@ impl NvidiaSmiDriver {
             if cleaned == "[N/A]" || cleaned == "N/A" || cleaned == "NONE" || cleaned.is_empty() {
                 default
             } else {
-                cleaned.parse::<i32>().unwrap_or(default)
+                cleaned
+                    .parse::<f64>()
+                    .map(|v| v.round() as i32)
+                    .unwrap_or(default)
             }
         };
 
@@ -210,7 +237,7 @@ impl NvidiaSmiDriver {
             || name.to_lowercase().contains("mobile")
             || max_pl > 115.0;
         let db_active = if is_mobile_or_boost {
-            Some(self.is_dynamic_boost_active())
+            Some(db_active_fn())
         } else {
             None
         };
@@ -227,13 +254,13 @@ impl NvidiaSmiDriver {
 
     /// Enables NVIDIA persistence mode to keep driver loaded in hybrid graphics.
     pub fn ensure_persistence_mode(&self) -> Result<()> {
-        let _ = Command::new(&self.binary_path).args(["-pm", "1"]).output();
+        let _ = self.new_command().args(["-pm", "1"]).output();
         Ok(())
     }
 
     /// Disables NVIDIA persistence mode to allow PCIe RTD3 D3cold deep sleep.
     pub fn disable_persistence_mode(&self) -> Result<()> {
-        let _ = Command::new(&self.binary_path).args(["-pm", "0"]).output();
+        let _ = self.new_command().args(["-pm", "0"]).output();
         Ok(())
     }
 
@@ -259,7 +286,8 @@ impl NvidiaSmiDriver {
             self.disable_persistence_mode()?;
         }
 
-        let output = Command::new(&self.binary_path)
+        let output = self
+            .new_command()
             .args(["-i", "0", "-pl", &format!("{}", tgp_w as u32)])
             .output()
             .map_err(|e| {
@@ -433,6 +461,17 @@ mod tests {
         std::fs::write(&mock_active, "active\n").unwrap();
 
         assert!(driver.is_dynamic_boost_active());
+    }
+
+    #[test]
+    fn test_gpu_parse_float_temperature() {
+        let line = "NVIDIA GeForce RTX 4060 Laptop GPU, 140.00, [N/A], 115.00, 140.00, 60.36";
+        let info = NvidiaSmiDriver::parse_gpu_csv_line(line, || false)
+            .expect("Windows nvidia-smi CSV output must parse cleanly");
+        assert_eq!(info.name, "NVIDIA GeForce RTX 4060 Laptop GPU");
+        assert_eq!(info.current_power_limit_w, 140.0);
+        assert_eq!(info.max_power_limit_w, 140.0);
+        assert_eq!(info.temperature_c, 60);
     }
 }
 

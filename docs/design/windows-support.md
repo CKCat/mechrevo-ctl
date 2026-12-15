@@ -88,7 +88,7 @@
 - `[事实]` 双显三模 `OemDisplayMode` 取值（`MySettingManager.UserSetDGgpuDirectConnectionSwitch`）：
   - **Intel 平台（本机 `GM6IQ0C`）**：`1` = 核显模式（`Intel_iGPU_only`），`2` = 独显直连（`Intel_dGPU_only`），`4` = 混合输出（`Intel_Dynamic`）。修改后需重启系统生效。
   - **AMD 平台**：`0` = 混合输出（`AMD_MSHybrid`），`1` = 独显直连（`AMD_dGPU_only`），`2` = 核显模式（`AMD_iGPU_only`）。
-- `[假设]` `NVRAM_STRUCT` 在 .NET 默认 `Sequential` 布局（按字段自然对齐含 padding，含 76 字节 `Reserved` 尾段）下的精确字节偏移，需在 **Phase 0 只读探针** 中抓取本机 `UniWillVariable` 原始 hex dump，核验 `ProjectID == 0x10`（16）、`APVersionCheck == 23` 及当前 `OemDisplayMode == 0x04`（混合输出）的精确字节偏移完全一致后，才允许解锁写入。
+- `[事实]` **Phase 0 实机定案（`GM6IQ0C` 管理员探针）**：`UniWillVariable` 实测总长度为 **180 字节**（写回时必须严格保留读取长度 `raw.len()`）。.NET `Sequential` 对齐偏移完全吻合：`OemBoardSsid=0x139A1D05`（`0x0000..0x0003`）、`ProjectID=16`（`0x0006`）、`PowerMode=2`（`0x002F`）、`APVersionCheck=23`（`0x0043`）、`ApExistFlag=1`（`0x005D`）、`ApUseFlag=1`（`0x0061`）、`OemDisplayMode=4` 混合输出（`0x0062`）、`FnKeyStatus=0`（`0x0067`）、`AudioCodecID=0x14F11F87`（`0x0068..0x006B`，Conexant/Senary SN6140）。
 
 ### 3.4 完整 EC RAM 寄存器映射表（`GM6IQ0C` / `RamFan1p5`）
 
@@ -114,7 +114,7 @@
 | **触摸板开关** | `0x07A6` (1958) | bit6 (`0x40`)：`0`=开启触摸板，`1`=禁用触摸板（可辅以 HID/PnP 开关） | `TouchpadToggle_ON` / `TouchpadToggle_OFF` |
 | **摄像头 E-Shutter** | `0x0727` (1831) | 保持高/低其余位（`& 0xE7`），写 `0x18` (24) 触发切换；辅以 `cfgmgr32.dll` PnP 设备启停 | `MySettingManager` Line 3418 |
 
-- `[假设]` **键盘背光控制通道待 Phase 0 实机定案**：本机当前未检出 ITE `VID_048D` USB HID 键盘设备，注册表显示 `KeyboardType = 1`、`SingleColorKeyboard = 0` 且存在 `HKLM\SOFTWARE\OEM\GamingCenter2\RGBKeyboard`（`PowerSwitch`/`ACLight`/`DCLight`）。需在 Phase 0 通过只读探针核实本机背光调节实际走 EC `0x0769..0x076B`（`ADDR_RGBKB_LEVEL_R/G/B`）+ `0x0767` bit5、单色寄存器 `0x078C`（`ADDR_SINGLEKBL_ENABLE`），还是特定 ACPI/WMI 接口，验证确认后再实现写入。
+- `[事实]` **键盘背光控制通道（Phase 0 实机 + `GCUService.exe` 反编译交叉确认）**：本机无 ITE `VID_048D` USB HID 键盘，实际走 `SingleZone` EC RAM 协议：`0x0766` bit2 (`0x04`) 为 EC 单区背光能力标志（实机 `0x97`）；亮度与电源开关位于 `0x078C`（`ADDR_SINGLEKBL_ENABLE`，bit1 `0x02`=关闭位，bit4 `0x10`=应用位，bits `[7:5]`=`0..=4` 五档亮度；实机 `0x62` 表示关闭或预设 3 档）；静态 RGB 颜色位于 `0x0769..0x076B`（`0..=50` 刻度，实机 `R=0, G=50, B=50`）配合 `0x0767` bit5 (`0x20`, `RGBKeybaord_Trigger`) 锁存；`0x1800..0x180F` 实测全为 `0xFF`（未映射）。
 
 ### 3.5 Windows 原生系统 API 对接表
 

@@ -1,12 +1,11 @@
 //! Background daemon for hardware monitoring, uevents, and IPC.
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
-use crate::core::battery::BatteryDriver;
-use crate::core::cpu::IntelRaplDriver;
-use crate::core::gpu::NvidiaSmiDriver;
-use crate::core::keyboard::KeyboardDriver;
-use crate::core::platform::{AcpiPlatformDriver, FanDriver, ProfileManager};
+use crate::backend::linux::LinuxSysfsBackend;
+use crate::backend::HardwareBackend;
 use crate::hal::SysfsContext;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/mechrevo-ctl.sock";
@@ -25,6 +24,21 @@ pub enum IpcRequest {
 }
 
 pub const DEFAULT_STATE_FILE_PATH: &str = "/var/lib/mechrevo/state.json";
+
+/// Returns the platform-appropriate default state persistence file path.
+pub fn default_state_file_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("mechrevo").join("state.json")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(DEFAULT_STATE_FILE_PATH)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SystemInfoReport {
@@ -84,13 +98,9 @@ pub struct IpcResponse {
 }
 
 pub struct MechrevoDaemon {
-    ctx: SysfsContext,
+    backend: Box<dyn HardwareBackend>,
     socket_path: String,
-    state_file_path: Option<String>,
-    profile_mgr: ProfileManager,
-    battery_drv: BatteryDriver,
-    keyboard_drv: KeyboardDriver,
-    fan_drv: FanDriver,
+    state_file_path: Option<PathBuf>,
     pub last_ac_state: Option<bool>,
     pub manual_profile_override: Option<String>,
     pub last_active_profile: String,
@@ -99,22 +109,25 @@ pub struct MechrevoDaemon {
 
 impl MechrevoDaemon {
     pub fn new(ctx: SysfsContext, socket_path: Option<String>) -> Self {
-        let cpu = IntelRaplDriver::new(ctx.clone());
-        let gpu = NvidiaSmiDriver::default().with_ctx(ctx.clone());
-        let platform = AcpiPlatformDriver::new(ctx.clone());
-        let fan = FanDriver::new(ctx.clone());
-        let profile_mgr = ProfileManager::new(cpu, gpu, platform, fan.clone());
-        let battery_drv = BatteryDriver::new(ctx.clone());
-        let keyboard_drv = KeyboardDriver::new(ctx.clone());
+        let state_file_path = Some(ctx.resolve(DEFAULT_STATE_FILE_PATH));
+        let backend = Box::new(LinuxSysfsBackend::new(ctx));
+        Self::with_backend(
+            backend,
+            socket_path.unwrap_or_else(|| DEFAULT_SOCKET_PATH.to_string()),
+            state_file_path,
+        )
+    }
 
+    /// Creates a daemon instance backed by any `HardwareBackend` implementation.
+    pub fn with_backend(
+        backend: Box<dyn HardwareBackend>,
+        endpoint: impl Into<String>,
+        state_file_path: Option<PathBuf>,
+    ) -> Self {
         let mut daemon = Self {
-            ctx,
-            socket_path: socket_path.unwrap_or_else(|| DEFAULT_SOCKET_PATH.to_string()),
-            state_file_path: Some(DEFAULT_STATE_FILE_PATH.to_string()),
-            profile_mgr,
-            battery_drv,
-            keyboard_drv,
-            fan_drv: fan,
+            backend,
+            socket_path: endpoint.into(),
+            state_file_path,
             last_ac_state: None,
             manual_profile_override: None,
             last_active_profile: "balanced".to_string(),
@@ -126,27 +139,26 @@ impl MechrevoDaemon {
         daemon
     }
 
-    pub fn state_file_path(&self) -> Option<&str> {
+    pub fn state_file_path(&self) -> Option<&Path> {
         self.state_file_path.as_deref()
     }
 
-    pub fn set_state_file_path(&mut self, path: Option<String>) {
+    pub fn set_state_file_path(&mut self, path: Option<PathBuf>) {
         self.state_file_path = path;
     }
 
     /// Restores persisted charge threshold and manual profile lock from disk.
     pub fn load_and_restore_state(&mut self) {
-        if let Some(ref path_str) = self.state_file_path {
-            let target = self.ctx.resolve(path_str);
+        if let Some(ref target) = self.state_file_path {
             if target.exists() {
-                if let Ok(content) = std::fs::read_to_string(&target) {
+                if let Ok(content) = std::fs::read_to_string(target) {
                     if let Ok(state) = serde_json::from_str::<DaemonState>(&content) {
                         if let Some(threshold) = state.charge_threshold {
                             tracing::info!("Restored battery threshold from disk: {}%", threshold);
                             self.persisted_charge_threshold = Some(threshold);
-                            if let Err(e) = self.battery_drv.set_charge_threshold(threshold) {
+                            if let Err(e) = self.backend.set_charge_threshold(threshold) {
                                 tracing::warn!(
-                                    "Failed initial apply of battery threshold: {} (will auto-sync once driver sysfs node is ready)",
+                                    "Failed initial apply of battery threshold: {} (will auto-sync once driver is ready)",
                                     e
                                 );
                             }
@@ -164,20 +176,19 @@ impl MechrevoDaemon {
 
     /// Saves the current charge threshold and profile configuration to disk.
     pub fn save_state(&self) {
-        if let Some(ref path_str) = self.state_file_path {
-            let target = self.ctx.resolve(path_str);
+        if let Some(ref target) = self.state_file_path {
             if let Some(parent) = target.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let current_threshold = self
                 .persisted_charge_threshold
-                .or_else(|| self.battery_drv.get_battery_status().map(|s| s.charge_threshold).ok());
+                .or_else(|| self.backend.get_battery_threshold());
             let state = DaemonState {
                 charge_threshold: current_threshold,
                 manual_profile: self.manual_profile_override.clone(),
             };
             if let Ok(json) = serde_json::to_string_pretty(&state) {
-                let _ = std::fs::write(&target, json);
+                let _ = std::fs::write(target, json);
             }
         }
     }
@@ -187,306 +198,19 @@ impl MechrevoDaemon {
     }
 
     /// Checks if AC power adapter is currently connected.
-    /// Universally probes /sys/class/power_supply for all external power supplies
-    /// (Mains barrel jack, USB Type-C PD charger, etc.), preventing Type-C PD charger
-    /// from being falsely treated as battery discharging mode.
     pub fn is_ac_online(&self) -> bool {
-        let base = self.ctx.resolve(crate::core::battery::POWER_SUPPLY_BASE);
-        let mut found_external_supply = false;
-
-        if base.exists() {
-            if let Ok(entries) = std::fs::read_dir(&base) {
-                for entry in entries.flatten() {
-                    let file_name = entry.file_name();
-                    let name_str = file_name.to_string_lossy();
-                    let dev_path = format!("{}/{}", crate::core::battery::POWER_SUPPLY_BASE, name_str);
-                    let type_node = format!("{}/type", dev_path);
-                    let online_node = format!("{}/online", dev_path);
-
-                    if let Ok(type_val) = self.ctx.read_text(&type_node) {
-                        let clean_type = type_val.trim().to_uppercase();
-                        // 任何非 Battery 的供电设备（Mains, USB, USB_TYPE_C, USB_PD, UPS, Wireless）均为外接电源
-                        if !clean_type.contains("BATTERY") {
-                            found_external_supply = true;
-                            if let Ok(online_val) = self.ctx.read_text(&online_node) {
-                                if online_val.trim() == "1" {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 仅当明确探测到外接电源设备且全部为离线 (0) 时，才确信处于纯电池模式
-        if found_external_supply {
-            return false;
-        }
-
-        // Fallback 1: Legacy and well-known AC adapter nodes (AC, AC0, ADP1)
-        for node in &[
-            AC_ONLINE_NODE,
-            "/sys/class/power_supply/AC0/online",
-            "/sys/class/power_supply/ADP1/online",
-        ] {
-            if self.ctx.exists(node) {
-                if let Ok(val) = self.ctx.read_text(node) {
-                    return val.trim() == "1";
-                }
-            }
-        }
-
-        // Fallback 2: Battery status heuristic
-        if let Ok(status) = self.battery_drv.get_battery_status() {
-            let lower = status.status.to_lowercase();
-            if lower.contains("charging") || lower.contains("full") {
-                return true;
-            }
-            if lower.contains("discharging") {
-                return false;
-            }
-            // If status is "not charging", check whether battery capacity reached charge threshold
-            if lower.contains("not charging") && status.capacity_percent + 2 >= status.charge_threshold {
-                return true;
-            }
-        }
-
-        true
+        self.backend.is_ac_online()
     }
 
-    /// Generates a complete, human-readable hardware status summary as root.
-    /// Provides zero-privilege desktop clients with transparent access despite PLATYPUS permissions.
+    /// Generates a complete, human-readable hardware status summary.
     pub fn get_system_status_summary(&self) -> String {
-        use std::fmt::Write;
-        let mut out = String::new();
-        let _ = writeln!(out, "==================================================");
-        let _ = writeln!(out, "      MECHREVO Control Center - System Status");
-        let _ = writeln!(out, "==================================================");
-
-        // 0. Hardware Chassis
-        let platform_drv = AcpiPlatformDriver::new(self.ctx.clone());
-        if let Some(chassis) = platform_drv.get_dmi_product_name() {
-            let _ = writeln!(out, "[*] Hardware Chassis: {}", chassis);
-        }
-
-        // 1. CPU
-        let cpu_drv = IntelRaplDriver::new(self.ctx.clone());
-        let hwmon = self.fan_drv.get_hwmon_snapshot();
-        match cpu_drv.get_power_limits() {
-            Ok(limits) => {
-                let temp_str = hwmon
-                    .cpu_temp_c
-                    .map(|t| format!(" | Temp: {}°C", t))
-                    .unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    "[*] Intel RAPL (CPU): PL1 = {:.0}W | PL2 = {:.0}W{}",
-                    limits.pl1_w, limits.pl2_w, temp_str
-                );
-            }
-            Err(e) => {
-                let temp_str = hwmon
-                    .cpu_temp_c
-                    .map(|t| format!(" (Temp: {}°C)", t))
-                    .unwrap_or_default();
-                let _ = writeln!(out, "[-] Intel RAPL (CPU): Unavailable ({}){}", e, temp_str);
-            }
-        }
-        let epp_nodes = cpu_drv.find_epp_nodes();
-        if let Some(first_epp) = epp_nodes.first() {
-            if let Ok(curr_epp) = self.ctx.read_text(first_epp) {
-                let _ = writeln!(out, "    Energy Perf Preference (EPP): {}", curr_epp);
-            }
-        }
-
-        // 2. GPU
-        let gpu_drv = NvidiaSmiDriver::default().with_ctx(self.ctx.clone());
-        if gpu_drv.is_available() {
-            match gpu_drv.get_gpu_info() {
-                Ok(info) if info.is_suspended => {
-                    let _ = writeln!(out, "[*] NVIDIA dGPU: {}", info.name);
-                    let db_str = match info.dynamic_boost_active {
-                        Some(true) => " | Dynamic Boost: [nvidia-powerd active]",
-                        Some(false) => " | Dynamic Boost: [nvidia-powerd inactive]",
-                        None => "",
-                    };
-                    let _ = writeln!(
-                        out,
-                        "    Power State: Suspended (PCIe RTD3 D3cold - Zero Wakeup){}",
-                        db_str
-                    );
-                }
-                Ok(info) => {
-                    let _ = writeln!(out, "[*] NVIDIA dGPU: {}", info.name);
-                    let tgp_str = match info.dynamic_boost_active {
-                        Some(true) => format!(
-                            "    TGP Limit: {:.0}W (115W Base + 25W Dynamic Boost [nvidia-powerd active])",
-                            info.current_power_limit_w
-                        ),
-                        Some(false) => format!(
-                            "    TGP Limit: {:.0}W (Base TGP; 25W Dynamic Boost inactive, run 'systemctl start nvidia-powerd')",
-                            info.current_power_limit_w
-                        ),
-                        None => format!(
-                            "    TGP Limit: {:.0}W (Max: {:.0}W)",
-                            info.current_power_limit_w, info.max_power_limit_w
-                        ),
-                    };
-                    let _ = writeln!(out, "{}", tgp_str);
-                    let _ = writeln!(out, "    Temperature: {}°C", info.temperature_c);
-                }
-                Err(e) => {
-                    let _ = writeln!(out, "[-] NVIDIA dGPU: Query error ({})", e);
-                }
-            }
-        } else {
-            let _ = writeln!(out, "[-] NVIDIA dGPU: Not available or driver not loaded");
-        }
-
-        // 3. ACPI Platform Profile
-        match platform_drv.get_current_profile() {
-            Ok(profile) => {
-                let _ = writeln!(out, "[*] ACPI Platform Profile: {}", profile);
-            }
-            Err(_) => {
-                let _ = writeln!(
-                    out,
-                    "[-] ACPI Platform Profile: Not available in kernel (Active software profile: '{}', managed via native Intel RAPL & EPP; Note: EC fan curve not synchronized, consider fan-boost or tuxedo-drivers-dkms under heavy load)",
-                    self.last_active_profile
-                );
-            }
-        }
-
-        // 4. Battery
-        match self.battery_drv.get_battery_status() {
-            Ok(status) => {
-                let _ = writeln!(
-                    out,
-                    "[*] Battery: {}% ({}) | Threshold Limit: {}%",
-                    status.capacity_percent, status.status, status.charge_threshold
-                );
-            }
-            Err(e) => {
-                let _ = writeln!(out, "[-] Battery: Unavailable ({})", e);
-            }
-        }
-
-        // 5. Keyboard
-        match self.keyboard_drv.get_brightness_percent() {
-            Ok(brightness) => {
-                let _ = writeln!(out, "[*] Keyboard Backlight: {}%", brightness);
-            }
-            Err(e) => {
-                let _ = writeln!(out, "[-] Keyboard Backlight: Unavailable ({})", e);
-            }
-        }
-
-        // 6. Cooling & Fans (hwmon + Fan Boost status)
-        let boost_str = match self.fan_drv.get_fan_boost() {
-            Some(true) => "Boost: ON",
-            Some(false) => "Boost: OFF",
-            None => "Boost: N/A",
-        };
-        let fan_rpm_str = match (hwmon.fan1_rpm, hwmon.fan2_rpm) {
-            (Some(f1), Some(f2)) => format!("Fan 1: {} RPM | Fan 2: {} RPM", f1, f2),
-            (Some(f1), None) => format!("Fan 1: {} RPM", f1),
-            (None, Some(f2)) => format!("Fan 2: {} RPM", f2),
-            (None, None) => "Managed by EC firmware".to_string(),
-        };
-        let _ = writeln!(out, "[*] Cooling (Fans): {} ({})", fan_rpm_str, boost_str);
-
-        let _ = write!(out, "==================================================");
-        out
+        self.backend.get_system_status_summary(&self.last_active_profile)
     }
 
     /// Gathers structured telemetry and status for GUI and automated consumers.
     pub fn get_system_status_info(&self) -> SystemInfoReport {
-        let platform_drv = AcpiPlatformDriver::new(self.ctx.clone());
-        let chassis = platform_drv
-            .get_dmi_product_name()
-            .unwrap_or_else(|| "Unknown Chassis".to_string());
-        let acpi_profile = platform_drv.get_current_profile().ok();
-
-        // 1. CPU
-        let cpu_drv = IntelRaplDriver::new(self.ctx.clone());
-        let hwmon = self.fan_drv.get_hwmon_snapshot();
-        let (cpu_pl1_w, cpu_pl2_w) = match cpu_drv.get_power_limits() {
-            Ok(limits) => (Some(limits.pl1_w), Some(limits.pl2_w)),
-            Err(_) => (None, None),
-        };
-        let cpu_temp_c = hwmon.cpu_temp_c;
-        let cpu_epp = cpu_drv
-            .find_epp_nodes()
-            .first()
-            .and_then(|node| self.ctx.read_text(node).ok());
-
-        // 2. GPU
-        let gpu_drv = NvidiaSmiDriver::default().with_ctx(self.ctx.clone());
-        let (gpu_name, gpu_power_w, gpu_temp_c, gpu_d3cold, gpu_dynamic_boost) =
-            if gpu_drv.is_available() {
-                match gpu_drv.get_gpu_info() {
-                    Ok(info) if info.is_suspended => (
-                        Some(info.name),
-                        None,
-                        None,
-                        true,
-                        info.dynamic_boost_active,
-                    ),
-                    Ok(info) => (
-                        Some(info.name),
-                        Some(info.current_power_limit_w),
-                        Some(info.temperature_c),
-                        false,
-                        info.dynamic_boost_active,
-                    ),
-                    Err(_) => (None, None, None, false, None),
-                }
-            } else {
-                (None, None, None, false, None)
-            };
-
-        // 3. Battery
-        let (battery_percent, battery_status, battery_threshold) =
-            match self.battery_drv.get_battery_status() {
-                Ok(bat) => (
-                    Some(bat.capacity_percent),
-                    Some(bat.status),
-                    Some(bat.charge_threshold),
-                ),
-                Err(_) => (None, None, None),
-            };
-
-        // 4. Keyboard
-        let keyboard_brightness = self.keyboard_drv.get_brightness_percent().ok();
-
-        // 5. Fan
-        let fan_boost = self.fan_drv.get_fan_boost();
-
-        SystemInfoReport {
-            chassis,
-            active_profile: self.last_active_profile.clone(),
-            acpi_profile,
-            cpu_pl1_w,
-            cpu_pl2_w,
-            cpu_temp_c,
-            cpu_epp,
-            gpu_name,
-            gpu_power_w,
-            gpu_temp_c,
-            gpu_d3cold,
-            gpu_dynamic_boost,
-            battery_percent,
-            battery_status,
-            battery_threshold,
-            keyboard_brightness,
-            fan_boost,
-            fan1_rpm: hwmon.fan1_rpm,
-            fan2_rpm: hwmon.fan2_rpm,
-            ac_online: self.is_ac_online(),
-        }
+        self.backend.get_system_status_info(&self.last_active_profile)
     }
-
 
     /// Evaluates AC state transition and applies power profile safely.
     pub fn evaluate_ac_state(&mut self) {
@@ -499,25 +223,24 @@ impl MechrevoDaemon {
                     .clone()
                     .unwrap_or_else(|| "balanced".to_string());
                 tracing::info!("AC adapter connected -> Applying {} profile", target);
-                let _ = self.profile_mgr.apply_profile(&target);
+                let _ = self.backend.apply_profile(&target);
                 self.last_active_profile = target;
             } else {
                 tracing::info!("On battery power -> Applying office power saving profile");
-                let _ = self.profile_mgr.apply_profile("office");
+                let _ = self.backend.apply_profile("office");
                 self.last_active_profile = "office".to_string();
             }
         }
 
         // Automatically sync persisted battery threshold if hardware is currently out of sync
-        // (handles late-probing DKMS drivers, cold-boot EC reset, and AC plug state changes)
         if let Some(thresh) = self.persisted_charge_threshold {
-            if let Ok(status) = self.battery_drv.get_battery_status() {
-                if status.charge_threshold != thresh {
-                    if let Ok(()) = self.battery_drv.set_charge_threshold(thresh) {
+            if let Some(hw_thresh) = self.backend.get_battery_threshold() {
+                if hw_thresh != thresh {
+                    if let Ok(()) = self.backend.set_charge_threshold(thresh) {
                         tracing::info!(
                             "Synchronized battery charge threshold to {}% (hardware was {}%)",
                             thresh,
-                            status.charge_threshold
+                            hw_thresh
                         );
                     }
                 }
@@ -529,7 +252,7 @@ impl MechrevoDaemon {
     pub fn handle_ipc_request(&mut self, payload: &str) -> String {
         let req: Result<IpcRequest, serde_json::Error> = serde_json::from_str(payload);
         let response = match req {
-            Ok(IpcRequest::Profile { mode }) => match self.profile_mgr.apply_profile(&mode) {
+            Ok(IpcRequest::Profile { mode }) => match self.backend.apply_profile(&mode) {
                 Ok(res) => {
                     self.manual_profile_override = Some(mode.clone());
                     self.last_active_profile = mode;
@@ -547,15 +270,16 @@ impl MechrevoDaemon {
                 },
             },
             Ok(IpcRequest::Battery { threshold }) => {
-                match self.battery_drv.set_charge_threshold(threshold) {
+                match self.backend.set_charge_threshold(threshold) {
                     Ok(()) => {
                         self.persisted_charge_threshold = Some(threshold);
                         self.save_state();
+                        let note = self.backend.battery_threshold_set_note().unwrap_or("");
                         IpcResponse {
                             success: true,
                             message: Some(format!(
-                                "Battery charge threshold set to {}% (Note: If battery continues charging past limit, toggle conservation mode once in BIOS/Windows to initialize EC register 0x087F)",
-                                threshold
+                                "Battery charge threshold set to {}%{}",
+                                threshold, note
                             )),
                             error: None,
                         }
@@ -568,7 +292,7 @@ impl MechrevoDaemon {
                 }
             }
             Ok(IpcRequest::Keyboard { brightness }) => {
-                match self.keyboard_drv.set_brightness_percent(brightness) {
+                match self.backend.set_keyboard_brightness(brightness) {
                     Ok(()) => IpcResponse {
                         success: true,
                         message: Some(format!("Keyboard brightness set to {}%", brightness)),
@@ -582,7 +306,7 @@ impl MechrevoDaemon {
                 }
             }
             Ok(IpcRequest::FanBoost { enable }) => {
-                match self.fan_drv.set_fan_boost(enable) {
+                match self.backend.set_fan_boost(enable) {
                     Ok(()) => {
                         let state_str = if enable {
                             "enabled (maximum cooling)"
@@ -603,7 +327,6 @@ impl MechrevoDaemon {
                 }
             }
             Ok(IpcRequest::ReloadProfile) => {
-                // 强制重新探测当前真实的 AC 供电状态 (解决合盖休眠期间拔除或插入电源问题)
                 let ac_online = self.is_ac_online();
                 self.last_ac_state = Some(ac_online);
                 let target = if ac_online {
@@ -611,16 +334,14 @@ impl MechrevoDaemon {
                         .clone()
                         .unwrap_or_else(|| self.last_active_profile.clone())
                 } else {
-                    // 电池供电下强制降级为 office 节能模式，保护电池避免过流脱扣与快速耗尽
                     "office".to_string()
                 };
 
-                match self.profile_mgr.apply_profile(&target) {
+                match self.backend.apply_profile(&target) {
                     Ok(_) => {
                         self.last_active_profile = target.clone();
-                        // 工业级自愈：休眠唤醒后 EC 易丢失寄存器配置，强制重放电池阈值
                         let bat_rearm_msg = if let Some(thresh) = self.persisted_charge_threshold {
-                            match self.battery_drv.set_charge_threshold(thresh) {
+                            match self.backend.set_charge_threshold(thresh) {
                                 Ok(()) => format!(" (Battery threshold re-armed: {}%)", thresh),
                                 Err(e) => format!(" (Battery re-arm failed: {})", e),
                             }
