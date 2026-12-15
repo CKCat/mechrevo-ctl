@@ -5,6 +5,7 @@ use crate::daemon::SystemInfoReport;
 use crate::error::Result;
 
 pub mod linux;
+pub mod windows;
 
 /// Abstracts platform-specific hardware control and telemetry for `MechrevoDaemon`.
 pub trait HardwareBackend: Send {
