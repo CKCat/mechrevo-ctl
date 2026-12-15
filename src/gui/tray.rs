@@ -240,6 +240,7 @@ mod win_tray {
         apply_tray_menu_selection, format_tray_tooltip, generate_tray_icon_rgba, map_tray_menu_id,
         IpcAction, MechrevoTray, TrayCommand,
     };
+    use crate::gui::icons;
 
     const WM_APP_TRAY_CMD: u32 = WM_APP + 1;
 
@@ -329,6 +330,17 @@ mod win_tray {
     }
 
     fn build_icon(profile: &str) -> Result<Icon, String> {
+        let primary_ico = match profile {
+            "turbo" => icons::TRAY_TURBO_ICO,
+            "office" => icons::TRAY_OFFICE_ICO,
+            _ => icons::TRAY_BALANCED_ICO,
+        };
+        if let Ok(handle) = icons::create_hicon_from_ico_bytes(primary_ico) {
+            return Ok(Icon::from_handle(handle));
+        }
+        if let Ok(handle) = icons::create_hicon_from_ico_bytes(icons::APP_LOGO_ICO) {
+            return Ok(Icon::from_handle(handle));
+        }
         let rgba = generate_tray_icon_rgba(profile);
         Icon::from_rgba(rgba, 32, 32).map_err(|e| format!("Failed to build tray icon: {e}"))
     }

@@ -2,6 +2,11 @@
 
 use eframe::egui::{self, Color32, Image, Margin, Response, Rounding, Sense, Vec2};
 
+pub const APP_LOGO_ICO: &[u8] = include_bytes!("../../gui/controlcenter_MR.ico");
+pub const TRAY_OFFICE_ICO: &[u8] = include_bytes!("../../gui/TrayIcon/tray_icon_office_mode.ico");
+pub const TRAY_BALANCED_ICO: &[u8] = include_bytes!("../../gui/TrayIcon/tray_icon_gaming_mode.ico");
+pub const TRAY_TURBO_ICO: &[u8] = include_bytes!("../../gui/TrayIcon/tray_icon_turbo_mode.ico");
+
 pub const SVG_CHECK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>"#;
 
 pub const SVG_ALERT_TRIANGLE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>"#;
@@ -104,4 +109,267 @@ pub fn render_icon_button(
     }
     resp
 }
+
+/// Extracts the payload slice of the first image entry from an `.ico` container.
+pub fn extract_first_ico_entry(ico: &[u8]) -> Option<&[u8]> {
+    // ICONDIR (6 bytes: reserved=0, type=1, count>=1) + first ICONDIRENTRY (16 bytes)
+    if ico.len() < 22 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let res_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]);
+    if reserved != 0 || res_type != 1 || count == 0 {
+        return None;
+    }
+
+    let data_size = usize::try_from(u32::from_le_bytes([ico[14], ico[15], ico[16], ico[17]])).ok()?;
+    let data_offset = usize::try_from(u32::from_le_bytes([ico[18], ico[19], ico[20], ico[21]])).ok()?;
+    let end = data_offset.checked_add(data_size)?;
+    if data_size == 0 || end > ico.len() {
+        return None;
+    }
+    Some(&ico[data_offset..end])
+}
+
+/// Converts a 32-bit BGRA pixel buffer to RGBA in place.
+pub fn bgra_to_rgba_in_place(buf: &mut [u8]) {
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+}
+
+#[cfg(windows)]
+mod win_icon {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{FALSE, TRUE};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
+        DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, RGBQUAD,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, DestroyIcon, GetIconInfo, HICON, ICONINFO, LR_DEFAULTCOLOR,
+    };
+
+    use super::{APP_LOGO_ICO, bgra_to_rgba_in_place, extract_first_ico_entry};
+
+    struct OwnedIcon(HICON);
+
+    impl Drop for OwnedIcon {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created via `CreateIconFromResourceEx`.
+                unsafe {
+                    DestroyIcon(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedBitmap(HBITMAP);
+
+    impl Drop for OwnedBitmap {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an `HBITMAP` allocated by `GetIconInfo`.
+                unsafe {
+                    DeleteObject(self.0.cast::<c_void>());
+                }
+            }
+        }
+    }
+
+    struct OwnedDc(HDC);
+
+    impl Drop for OwnedDc {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created via `CreateCompatibleDC`.
+                unsafe {
+                    DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    /// Creates a native Win32 `HICON` handle from embedded `.ico` bytes.
+    /// Caller owns the returned handle (`isize`) or passes it directly to `tray_icon::Icon::from_handle`.
+    pub fn create_hicon_from_ico_bytes(ico: &[u8]) -> Result<isize, String> {
+        let entry = extract_first_ico_entry(ico)
+            .ok_or_else(|| "Invalid or empty embedded .ico resource".to_string())?;
+        let entry_len = u32::try_from(entry.len())
+            .map_err(|_| "Embedded .ico entry too large".to_string())?;
+
+        // SAFETY: `entry` points to `entry_len` readable bytes from a validated ICO directory entry.
+        let handle = unsafe {
+            CreateIconFromResourceEx(
+                entry.as_ptr(),
+                entry_len,
+                TRUE,
+                0x0003_0000,
+                0,
+                0,
+                LR_DEFAULTCOLOR,
+            )
+        };
+        if handle.is_null() {
+            return Err("CreateIconFromResourceEx returned null handle".to_string());
+        }
+        Ok(handle as isize)
+    }
+
+    /// Decodes the embedded `controlcenter_MR.ico` into top-down RGBA8 pixels for `egui`.
+    pub fn load_app_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
+        let raw_handle = create_hicon_from_ico_bytes(APP_LOGO_ICO).ok()?;
+        let icon = OwnedIcon(raw_handle as HICON);
+
+        // SAFETY: `ICONINFO` is a POD Win32 struct filled by `GetIconInfo`.
+        let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+        // SAFETY: `icon.0` is a valid non-null `HICON`; `info` receives owned `HBITMAP` handles.
+        if unsafe { GetIconInfo(icon.0, &raw mut info) } == FALSE {
+            return None;
+        }
+        let color_bmp = OwnedBitmap(info.hbmColor);
+        let _mask_bmp = OwnedBitmap(info.hbmMask);
+        if color_bmp.0.is_null() {
+            return None;
+        }
+
+        // SAFETY: `BITMAP` is a POD struct filled by `GetObjectW`.
+        let mut bmp: BITMAP = unsafe { std::mem::zeroed() };
+        let bmp_sz = i32::try_from(std::mem::size_of::<BITMAP>()).ok()?;
+        // SAFETY: Querying dimensions of valid `HBITMAP` `color_bmp.0`.
+        if unsafe { GetObjectW(color_bmp.0.cast::<c_void>(), bmp_sz, (&raw mut bmp).cast::<c_void>()) } == 0 {
+            return None;
+        }
+
+        let width = u32::try_from(bmp.bmWidth).ok()?;
+        let height = u32::try_from(bmp.bmHeight).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        // SAFETY: Creating a memory DC compatible with the screen (`null_mut()`).
+        let dc = OwnedDc(unsafe { CreateCompatibleDC(null_mut()) });
+        if dc.0.is_null() {
+            return None;
+        }
+
+        let neg_height = -i32::try_from(height).ok()?;
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).ok()?,
+                biWidth: i32::try_from(width).ok()?,
+                biHeight: neg_height, // Negative height requests top-down DIB rows.
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [RGBQUAD {
+                rgbBlue: 0,
+                rgbGreen: 0,
+                rgbRed: 0,
+                rgbReserved: 0,
+            }],
+        };
+
+        let byte_len = usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?.checked_mul(4)?;
+        let mut pixels = vec![0u8; byte_len];
+        // SAFETY: `pixels` has exact 32bpp capacity `width * height * 4` matching `bmi`.
+        let scanlines = unsafe {
+            GetDIBits(
+                dc.0,
+                color_bmp.0,
+                0,
+                height,
+                pixels.as_mut_ptr().cast::<c_void>(),
+                &raw mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if scanlines <= 0 {
+            return None;
+        }
+
+        bgra_to_rgba_in_place(&mut pixels);
+        Some((pixels, width, height))
+    }
+}
+
+#[cfg(windows)]
+pub use win_icon::{create_hicon_from_ico_bytes, load_app_logo_rgba};
+
+#[cfg(not(windows))]
+pub fn load_app_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_first_ico_entry_embedded_assets() {
+        for (name, bytes) in [
+            ("app_logo", APP_LOGO_ICO),
+            ("office", TRAY_OFFICE_ICO),
+            ("balanced", TRAY_BALANCED_ICO),
+            ("turbo", TRAY_TURBO_ICO),
+        ] {
+            let entry = extract_first_ico_entry(bytes)
+                .unwrap_or_else(|| panic!("Embedded ICO '{name}' failed directory validation"));
+            assert!(!entry.is_empty(), "ICO '{name}' entry must not be empty");
+        }
+
+        // Reject truncated / wrong-type headers
+        assert!(extract_first_ico_entry(&[0u8; 10]).is_none());
+        let mut bad_bounds = vec![0u8; 22];
+        bad_bounds[2] = 1; // icon type
+        bad_bounds[4] = 1; // count = 1
+        bad_bounds[14] = 100; // size = 100 > len
+        bad_bounds[18] = 22;
+        assert!(extract_first_ico_entry(&bad_bounds).is_none());
+    }
+
+    #[test]
+    fn test_bgra_to_rgba_in_place() {
+        let mut buf = vec![0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80];
+        bgra_to_rgba_in_place(&mut buf);
+        assert_eq!(buf, vec![0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0x80]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_load_app_logo_and_tray_hicons_on_windows() {
+        let (rgba, w, h) = load_app_logo_rgba().expect("controlcenter_MR.ico must decode");
+        assert_eq!(w, 256);
+        assert_eq!(h, 256);
+        assert_eq!(rgba.len(), 256 * 256 * 4);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+        for (name, bytes) in [
+            ("office", TRAY_OFFICE_ICO),
+            ("balanced", TRAY_BALANCED_ICO),
+            ("turbo", TRAY_TURBO_ICO),
+        ] {
+            let hicon = create_hicon_from_ico_bytes(bytes)
+                .unwrap_or_else(|e| panic!("Failed to create HICON for {name}: {e}"));
+            assert_ne!(hicon, 0);
+            // SAFETY: Cleaning up the temporary test HICON created by `create_hicon_from_ico_bytes`.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(
+                    hicon as windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+                );
+            }
+        }
+    }
+}
+
 

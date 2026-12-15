@@ -57,6 +57,7 @@ pub struct MechrevoGuiApp {
     tray_handle: Arc<Mutex<Option<TrayServiceHandle>>>,
     tray_rx: Receiver<TrayCommand>,
     force_quit: Arc<AtomicBool>,
+    brand_logo: Option<egui::TextureHandle>,
     pub window_visible: bool,
     minimize_to_tray: bool,
     autostart: bool,
@@ -114,6 +115,17 @@ impl MechrevoGuiApp {
             let _ = action_tx.send(IpcAction::FetchPhase2State);
         }
 
+        let brand_logo = icons::load_app_logo_rgba().and_then(|(rgba, w, h)| {
+            let w_usize = usize::try_from(w).ok()?;
+            let h_usize = usize::try_from(h).ok()?;
+            let img = egui::ColorImage::from_rgba_unmultiplied([w_usize, h_usize], &rgba);
+            Some(cc.egui_ctx.load_texture(
+                "mechrevo_brand_logo",
+                img,
+                egui::TextureOptions::LINEAR,
+            ))
+        });
+
         Self {
             info: None,
             action_tx,
@@ -138,6 +150,7 @@ impl MechrevoGuiApp {
             tray_handle: shared_tray,
             tray_rx,
             force_quit,
+            brand_logo,
             window_visible: true,
             minimize_to_tray: true,
             autostart: is_autostart_enabled(),
@@ -342,6 +355,10 @@ impl eframe::App for MechrevoGuiApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    if let Some(ref tex) = self.brand_logo {
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(22.0)));
+                        ui.add_space(4.0);
+                    }
                     ui.label(
                         RichText::new("MECHREVO")
                             .color(theme::ACCENT_CYAN)

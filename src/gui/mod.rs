@@ -12,19 +12,30 @@ pub mod worker;
 
 pub use app::MechrevoGuiApp;
 
-use eframe::egui::Vec2;
+use std::sync::Arc;
+use eframe::egui::{self, Vec2};
 
 /// Runs the native MECHREVO Control Center GUI desktop application.
 pub fn run() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let start_minimized = args.iter().any(|a| a == "--minimized" || a == "--tray");
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(Vec2::new(880.0, 720.0))
+        .with_min_inner_size(Vec2::new(800.0, 600.0))
+        .with_title("机械革命控制中心 - MECHREVO Control Center")
+        .with_visible(!start_minimized);
+
+    if let Some((rgba, width, height)) = icons::load_app_logo_rgba() {
+        viewport = viewport.with_icon(Arc::new(egui::IconData {
+            rgba,
+            width,
+            height,
+        }));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size(Vec2::new(880.0, 720.0))
-            .with_min_inner_size(Vec2::new(800.0, 600.0))
-            .with_title("机械革命控制中心 - MECHREVO Control Center")
-            .with_visible(!start_minimized),
+        viewport,
         ..Default::default()
     };
 
