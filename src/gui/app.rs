@@ -1,6 +1,6 @@
 //! Application state and eframe::App implementation with event-driven Zero-CPU Idle scheduling.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,6 +65,9 @@ pub struct MechrevoGuiApp {
     tray_handle: Arc<Mutex<Option<TrayServiceHandle>>>,
     tray_rx: Receiver<TrayCommand>,
     force_quit: Arc<AtomicBool>,
+    // Read on Windows by `update()` for Win32 HWND caching/focusing; held on Linux only to satisfy `MechrevoTray`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    main_hwnd: Arc<AtomicIsize>,
     brand_logo: Option<egui::TextureHandle>,
     pub window_visible: bool,
     minimize_to_tray: bool,
@@ -72,7 +75,7 @@ pub struct MechrevoGuiApp {
 }
 
 impl MechrevoGuiApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
         // Install egui_extras image and SVG loaders
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
@@ -93,7 +96,14 @@ impl MechrevoGuiApp {
             auto_refresh_active,
         } = spawn_worker(cc.egui_ctx.clone(), shared_tray.clone());
 
+        is_window_visible.store(!start_minimized, Ordering::Relaxed);
         let force_quit = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let initial_hwnd = super::tray::find_main_window_hwnd(super::MAIN_WINDOW_TITLE);
+        #[cfg(not(windows))]
+        let initial_hwnd = 0_isize;
+        let main_hwnd = Arc::new(AtomicIsize::new(initial_hwnd));
+
         let tray = MechrevoTray {
             active_profile: "balanced".to_string(),
             fan_boost: false,
@@ -106,6 +116,7 @@ impl MechrevoGuiApp {
             action_tx: action_tx.clone(),
             is_window_visible: is_window_visible.clone(),
             force_quit: force_quit.clone(),
+            main_hwnd: main_hwnd.clone(),
             ctx: cc.egui_ctx.clone(),
         };
 
@@ -168,8 +179,9 @@ impl MechrevoGuiApp {
             tray_handle: shared_tray,
             tray_rx,
             force_quit,
+            main_hwnd,
             brand_logo,
-            window_visible: true,
+            window_visible: !start_minimized,
             minimize_to_tray: true,
             autostart: is_autostart_enabled(),
         }
@@ -199,7 +211,19 @@ impl MechrevoGuiApp {
 }
 
 impl eframe::App for MechrevoGuiApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_tray();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if self.main_hwnd.load(Ordering::Relaxed) == 0 {
+            let found = super::tray::find_main_window_hwnd(super::MAIN_WINDOW_TITLE);
+            if found != 0 {
+                self.main_hwnd.store(found, Ordering::Relaxed);
+            }
+        }
+
         // Keep window_visible aligned with atomic updates initiated by the Windows tray thread.
         self.window_visible = self.is_window_visible.load(Ordering::Relaxed);
 
@@ -220,7 +244,9 @@ impl eframe::App for MechrevoGuiApp {
                 TrayCommand::ShowWindow => {
                     #[cfg(windows)]
                     {
-                        self.window_visible = self.is_window_visible.load(Ordering::Relaxed);
+                        self.window_visible = true;
+                        super::tray::bring_hwnd_to_front(self.main_hwnd.load(Ordering::Relaxed));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     #[cfg(not(windows))]
                     {
@@ -230,7 +256,7 @@ impl eframe::App for MechrevoGuiApp {
                 TrayCommand::HideWindow => {
                     #[cfg(windows)]
                     {
-                        self.window_visible = self.is_window_visible.load(Ordering::Relaxed);
+                        self.window_visible = false;
                     }
                     #[cfg(not(windows))]
                     {

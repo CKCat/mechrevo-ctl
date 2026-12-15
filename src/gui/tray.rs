@@ -1,6 +1,6 @@
 //! System tray integration (`ksni` on Linux, `tray-icon` + `muda` on Windows).
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicIsize};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use eframe::egui;
@@ -19,6 +19,39 @@ pub enum TrayCommand {
     Quit,
 }
 
+/// Win32 HWND preparation action required before posting `WM_CLOSE` on quit so that
+/// eframe/winit actually runs one frame (hidden windows never receive `WM_PAINT`,
+/// and minimized windows skip redraws in eframe).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinQuitWakeAction {
+    None,
+    ShowNoActivate,
+    Restore,
+}
+
+/// Computes the target visibility for a Windows tray left-click toggle, preferring the live
+/// Win32 HWND visibility (`!is_iconic && is_visible`) and falling back to `cached_visible`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn decide_win_toggle_visibility(
+    win32_shown_and_not_iconic: Option<bool>,
+    cached_visible: bool,
+) -> bool {
+    !win32_shown_and_not_iconic.unwrap_or(cached_visible)
+}
+
+/// Determines how a Windows HWND must be woken before `WM_CLOSE` can run through eframe.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn decide_win_quit_wake_action(is_visible: bool, is_iconic: bool) -> WinQuitWakeAction {
+    if is_iconic {
+        WinQuitWakeAction::Restore
+    } else if !is_visible {
+        WinQuitWakeAction::ShowNoActivate
+    } else {
+        WinQuitWakeAction::None
+    }
+}
+
 #[derive(Clone)]
 pub struct MechrevoTray {
     pub active_profile: String,
@@ -32,6 +65,7 @@ pub struct MechrevoTray {
     pub action_tx: Sender<IpcAction>,
     pub is_window_visible: Arc<AtomicBool>,
     pub force_quit: Arc<AtomicBool>,
+    pub main_hwnd: Arc<AtomicIsize>,
     pub ctx: egui::Context,
 }
 
@@ -221,9 +255,92 @@ impl TrayServiceHandle {
 }
 
 #[cfg(windows)]
+/// Finds the top-level Win32 `HWND` owned by the current process matching `title` verbatim.
+/// Returns `0` if not found yet.
+pub fn find_main_window_hwnd(title: &str) -> isize {
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    if title.is_empty() {
+        return 0;
+    }
+
+    struct FindWindowCtx {
+        target_pid: u32,
+        target_title_utf16: Vec<u16>,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if lparam == 0 {
+            return 1;
+        }
+        // SAFETY: `lparam` points to the live stack-allocated `FindWindowCtx` for the duration of `EnumWindows`.
+        let ctx = unsafe { &mut *(lparam as *mut FindWindowCtx) };
+        let mut pid: u32 = 0;
+        // SAFETY: Standard Win32 query on a valid `HWND` provided by `EnumWindows`.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+        }
+        if pid != ctx.target_pid {
+            return 1;
+        }
+        let mut buf = [0u16; 512];
+        // SAFETY: `buf` has capacity 512 UTF-16 code units.
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), 512) };
+        if len > 0 {
+            let slice = &buf[..usize::try_from(len).unwrap_or(0)];
+            if slice == ctx.target_title_utf16.as_slice() {
+                ctx.found = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    let mut ctx = FindWindowCtx {
+        // SAFETY: Querying current process ID is always safe.
+        target_pid: unsafe { GetCurrentProcessId() },
+        target_title_utf16: title.encode_utf16().collect(),
+        found: null_mut(),
+    };
+    // SAFETY: `EnumWindows` synchronously invokes `enum_windows_proc` before returning.
+    unsafe {
+        EnumWindows(Some(enum_windows_proc), (&raw mut ctx) as LPARAM);
+    }
+    ctx.found as isize
+}
+
+#[cfg(windows)]
+/// Brings an existing Win32 window handle to the foreground if still valid.
+pub fn bring_hwnd_to_front(hwnd_raw: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, IsWindow, SetForegroundWindow,
+    };
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    // SAFETY: Validated non-null `HWND` via `IsWindow` before invoking Win32 z-order calls.
+    unsafe {
+        if IsWindow(hwnd) != 0 {
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(windows)]
 mod win_tray {
     use std::ptr::null_mut;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
@@ -231,14 +348,18 @@ mod win_tray {
     use eframe::egui;
     use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_APP, WM_QUIT,
+        BringWindowToTop, DispatchMessageW, GetMessageW, IsIconic, IsWindow, IsWindowVisible, MSG,
+        PostMessageW, PostThreadMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+        SetForegroundWindow, ShowWindowAsync, TranslateMessage, WM_APP, WM_CLOSE, WM_QUIT,
     };
 
     use super::{
-        apply_tray_menu_selection, format_tray_tooltip, generate_tray_icon_rgba, map_tray_menu_id,
-        IpcAction, MechrevoTray, TrayCommand,
+        apply_tray_menu_selection, decide_win_quit_wake_action, decide_win_toggle_visibility,
+        format_tray_tooltip, generate_tray_icon_rgba, map_tray_menu_id, IpcAction, MechrevoTray,
+        TrayCommand, WinQuitWakeAction,
     };
     use crate::gui::icons;
 
@@ -565,14 +686,18 @@ mod win_tray {
                 }
                 WinTrayMsg::MenuClicked(id) => {
                     if let Some(tray_cmd) = map_tray_menu_id(&id, state.fan_boost) {
-                        handle_tray_command(tray_icon, items, state, tray_cmd);
+                        if handle_tray_command(tray_icon, items, state, tray_cmd) {
+                            return true;
+                        }
                     } else {
                         // Re-sync in case a stray menu item toggled its visual checkmark.
                         items.sync(state);
                     }
                 }
                 WinTrayMsg::ToggleWindow => {
-                    handle_tray_command(tray_icon, items, state, TrayCommand::ToggleWindow);
+                    if handle_tray_command(tray_icon, items, state, TrayCommand::ToggleWindow) {
+                        return true;
+                    }
                 }
                 WinTrayMsg::Shutdown => {
                     return true;
@@ -582,8 +707,43 @@ mod win_tray {
         false
     }
 
+    fn resolve_main_hwnd(slot: &AtomicIsize) -> Option<HWND> {
+        let cached = slot.load(Ordering::Relaxed);
+        if cached != 0 {
+            let hwnd = cached as HWND;
+            // SAFETY: Validating cached handle with `IsWindow` before returning.
+            if unsafe { IsWindow(hwnd) } != 0 {
+                return Some(hwnd);
+            }
+        }
+        let found = super::find_main_window_hwnd(crate::gui::MAIN_WINDOW_TITLE);
+        if found != 0 {
+            slot.store(found, Ordering::Relaxed);
+            return Some(found as HWND);
+        }
+        None
+    }
+
     fn set_viewport_visibility(state: &MechrevoTray, visible: bool) {
         state.is_window_visible.store(visible, Ordering::Relaxed);
+        if let Some(hwnd) = resolve_main_hwnd(&state.main_hwnd) {
+            if visible {
+                // Directly restore/show the hidden Win32 HWND first because Windows does not
+                // dispatch `WM_PAINT` to `SW_HIDE` windows and eframe skips minimized redraws.
+                // SAFETY: `hwnd` was validated by `resolve_main_hwnd` (`IsWindow` != 0).
+                unsafe {
+                    let show_cmd = if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW };
+                    let _ = ShowWindowAsync(hwnd, show_cmd);
+                    let _ = BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            } else {
+                // SAFETY: `hwnd` was validated by `resolve_main_hwnd` (`IsWindow` != 0).
+                unsafe {
+                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                }
+            }
+        }
         if visible {
             state
                 .ctx
@@ -605,47 +765,78 @@ mod win_tray {
         items: &WinMenuItems,
         state: &mut MechrevoTray,
         cmd: TrayCommand,
-    ) {
+    ) -> bool {
         match cmd {
             TrayCommand::SetProfile(ref profile) => {
                 let profile_changed = apply_tray_menu_selection(state, &cmd);
                 sync_tray_ui(tray_icon, items, state, profile_changed);
                 let _ = state.action_tx.send(IpcAction::SetProfile(profile.clone()));
                 state.ctx.request_repaint();
+                false
             }
             TrayCommand::SetFanBoost(enable) => {
                 apply_tray_menu_selection(state, &cmd);
                 sync_tray_ui(tray_icon, items, state, false);
                 let _ = state.action_tx.send(IpcAction::SetFanBoost(enable));
                 state.ctx.request_repaint();
+                false
             }
             TrayCommand::SetBattery(threshold) => {
                 apply_tray_menu_selection(state, &cmd);
                 sync_tray_ui(tray_icon, items, state, false);
                 let _ = state.action_tx.send(IpcAction::SetBattery(threshold));
                 state.ctx.request_repaint();
+                false
             }
             TrayCommand::ToggleWindow => {
-                let next = !state.is_window_visible.load(Ordering::Relaxed);
-                set_viewport_visibility(state, next);
-                let _ = state.tray_tx.send(TrayCommand::ToggleWindow);
+                let win32_shown = resolve_main_hwnd(&state.main_hwnd)
+                    // SAFETY: `h` is a validated live `HWND`.
+                    .map(|h| unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 });
+                let next_visible = decide_win_toggle_visibility(
+                    win32_shown,
+                    state.is_window_visible.load(Ordering::Relaxed),
+                );
+                let resolved = if next_visible {
+                    TrayCommand::ShowWindow
+                } else {
+                    TrayCommand::HideWindow
+                };
+                handle_tray_command(tray_icon, items, state, resolved)
             }
             TrayCommand::ShowWindow => {
                 set_viewport_visibility(state, true);
                 let _ = state.tray_tx.send(TrayCommand::ShowWindow);
+                false
             }
             TrayCommand::HideWindow => {
                 set_viewport_visibility(state, false);
                 let _ = state.tray_tx.send(TrayCommand::HideWindow);
+                false
             }
             TrayCommand::Quit => {
                 state.force_quit.store(true, Ordering::Relaxed);
                 let _ = state.tray_tx.send(TrayCommand::Quit);
-                state
-                    .ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 state.ctx.request_repaint();
+                if let Some(hwnd) = resolve_main_hwnd(&state.main_hwnd) {
+                    // SAFETY: `hwnd` was validated by `resolve_main_hwnd`. Wake hidden/minimized
+                    // windows before posting `WM_CLOSE` so `eframe` executes `update()` and exits.
+                    unsafe {
+                        let is_visible = IsWindowVisible(hwnd) != 0;
+                        let is_iconic = IsIconic(hwnd) != 0;
+                        match decide_win_quit_wake_action(is_visible, is_iconic) {
+                            WinQuitWakeAction::Restore => {
+                                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                            }
+                            WinQuitWakeAction::ShowNoActivate => {
+                                let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                            }
+                            WinQuitWakeAction::None => {}
+                        }
+                        let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                }
+                true
             }
         }
     }
@@ -941,6 +1132,7 @@ mod tests {
             action_tx,
             is_window_visible: Arc::new(AtomicBool::new(true)),
             force_quit: Arc::new(AtomicBool::new(false)),
+            main_hwnd: Arc::new(AtomicIsize::new(0)),
             ctx: egui::Context::default(),
         };
 
@@ -962,6 +1154,43 @@ mod tests {
 
         apply_tray_menu_selection(&mut tray, &TrayCommand::SetBattery(60));
         assert_eq!(tray.battery_th, Some(60));
+    }
+
+    #[test]
+    fn test_decide_win_toggle_visibility() {
+        assert!(decide_win_toggle_visibility(Some(false), true));
+        assert!(!decide_win_toggle_visibility(Some(true), false));
+        assert!(decide_win_toggle_visibility(None, false));
+        assert!(!decide_win_toggle_visibility(None, true));
+    }
+
+    #[test]
+    fn test_decide_win_quit_wake_action() {
+        assert_eq!(
+            decide_win_quit_wake_action(true, false),
+            WinQuitWakeAction::None
+        );
+        assert_eq!(
+            decide_win_quit_wake_action(false, false),
+            WinQuitWakeAction::ShowNoActivate
+        );
+        assert_eq!(
+            decide_win_quit_wake_action(true, true),
+            WinQuitWakeAction::Restore
+        );
+        assert_eq!(
+            decide_win_quit_wake_action(false, true),
+            WinQuitWakeAction::Restore
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_find_main_window_hwnd_missing_returns_zero() {
+        assert_eq!(
+            find_main_window_hwnd("__mechrevo_nonexistent_window_title__"),
+            0
+        );
     }
 }
 
