@@ -337,16 +337,15 @@ impl eframe::App for MechrevoGuiApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Refresh button with SVG icon
-                        let refresh_btn = ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                            icons::render_svg(ui, "refresh", icons::SVG_REFRESH, Vec2::splat(12.0), Color32::WHITE);
-                            ui.button(if self.is_loading { "刷新中..." } else { "刷新" })
-                        }).inner;
-
-                        if refresh_btn.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
+                        let refresh_btn = icons::render_icon_button(
+                            ui,
+                            if self.is_loading { "刷新中..." } else { "刷新" },
+                            "refresh",
+                            icons::SVG_REFRESH,
+                            Vec2::splat(12.0),
+                            Color32::WHITE,
+                            false,
+                        );
                         if refresh_btn.clicked() {
                             self.is_loading = true;
                             let _ = self.action_tx.send(IpcAction::Refresh);

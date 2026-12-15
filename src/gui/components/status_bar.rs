@@ -74,20 +74,46 @@ pub fn format_status_message(raw: &str, is_err: bool) -> (String, Option<String>
             None,
         )
     } else if raw.contains("MUX mode set to ") {
+        let mode_label = if raw.contains("独显直连") || raw.contains("dgpu") {
+            "独显直连"
+        } else if raw.contains("混合输出") || raw.contains("hybrid") {
+            "混合输出"
+        } else if raw.contains("核显模式") || raw.contains("igpu") {
+            "核显模式"
+        } else {
+            "目标模式"
+        };
         (
-            "已更新 UEFI 双显三模设置".to_string(),
-            Some(format!("{raw}（已保存出厂 NVRAM 备份，重启系统后生效）")),
+            format!("已切换双显模式：{mode_label}"),
+            Some("已写入 UEFI 并备份出厂设置，重启后生效".to_string()),
         )
-    } else if raw.contains("Refresh rate set to ") {
+    } else if let Some(hz_part) = raw.strip_prefix("Refresh rate set to ") {
         (
-            "主屏幕刷新率已切换".to_string(),
-            Some(raw.to_string()),
+            format!("主屏刷新率已切换至 {}", hz_part.trim()),
+            None,
         )
-    } else if raw.starts_with("Switch ") {
-        (
-            "硬件开关状态已更新".to_string(),
-            Some(raw.to_string()),
-        )
+    } else if let Some(rest) = raw.strip_prefix("Switch ") {
+        let (slug, state_str) = rest
+            .split_once(" set to ")
+            .unwrap_or((rest.trim(), ""));
+        let name_zh = match slug.trim() {
+            "win-lock" => "Win 键锁定",
+            "fn-lock" => "功能键锁定 (Fn Lock)",
+            "num-lock" => "数字键盘锁定 (NumLock)",
+            "usb-charger" => "关机 USB 供电",
+            "ac-recovery" => "来电自动开机",
+            "touchpad" => "触摸板",
+            "camera" => "网络摄像头",
+            "wifi" => "WiFi",
+            "bluetooth" => "蓝牙",
+            other => other,
+        };
+        let state_zh = match state_str.trim() {
+            "on" => "已开启",
+            "off" => "已关闭",
+            other => other,
+        };
+        (format!("{name_zh}：{state_zh}"), None)
     } else {
         (raw.to_string(), None)
     }
@@ -96,7 +122,7 @@ pub fn format_status_message(raw: &str, is_err: bool) -> (String, Option<String>
 pub fn render_status_bar(
     ctx: &egui::Context,
     status_message: &mut Option<(String, bool, Instant)>,
-    chassis: &str,
+    _chassis: &str,
     minimize_to_tray: &mut bool,
     autostart: &mut bool,
     action_tx: &Sender<IpcAction>,
@@ -134,96 +160,102 @@ pub fn render_status_bar(
                 .inner_margin(Margin::symmetric(16.0, 7.0)),
         )
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if let Some((ref msg, is_err, _)) = status_message {
-                    let (title, detail) = format_status_message(msg, *is_err);
-                    let (badge_bg, icon_name, icon_svg, title_color, detail_color) = if *is_err {
-                        (
-                            Color32::from_rgb(185, 28, 28),
-                            "alert_triangle",
-                            icons::SVG_ALERT_TRIANGLE,
-                            Color32::from_rgb(254, 202, 202),
-                            Color32::from_rgb(252, 165, 165),
-                        )
-                    } else {
-                        (
-                            Color32::from_rgb(8, 145, 178),
-                            "check",
-                            icons::SVG_CHECK,
-                            Color32::WHITE,
-                            Color32::from_rgb(153, 246, 228),
-                        )
-                    };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // 1. Right-anchored permanent controls rendered first so they never overlap left messages.
+                ui.checkbox(minimize_to_tray, "关闭最小化到托盘")
+                    .on_hover_text("点击关闭窗口按钮时最小化到系统托盘，而非退出程序");
+                ui.add_space(6.0);
 
-                    let badge_text = if *is_err { "执行失败" } else { "生效成功" };
-                    icons::render_badge(ui, badge_text, badge_bg, Color32::WHITE, Some((icon_name, icon_svg)));
-                    ui.add_space(4.0);
-
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&title)
-                                .color(title_color)
-                                .strong()
-                                .size(12.0),
-                        )
-                        .truncate(true),
-                    );
-
-                    if let Some(ref det) = detail {
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("• {}", det))
-                                    .color(detail_color)
-                                    .size(11.0),
-                            )
-                            .truncate(true),
-                        );
-                    }
-
-                    ui.add_space(6.0);
-                    let close_btn = ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
-                        icons::render_svg(ui, "close", icons::SVG_CLOSE, Vec2::splat(10.0), Color32::from_rgb(203, 213, 225));
-                        ui.small_button(
-                            RichText::new("关闭")
-                                .color(Color32::from_rgb(203, 213, 225))
-                                .size(10.5),
-                        )
-                    }).inner;
-
-                    if close_btn.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if close_btn.clicked() {
-                        *status_message = None;
-                    }
-                } else {
-                    ui.label(
-                        RichText::new("快捷键: [1] 狂暴  [2] 平衡  [3] 办公  [B] 强冷  [R/F5] 刷新  [Ctrl+Q] 退出")
-                            .color(theme::TEXT_SECONDARY)
-                            .size(11.5),
-                    );
+                let autostart_resp = ui.checkbox(autostart, "开机静默自启");
+                if autostart_resp.changed() {
+                    let _ = action_tx.send(IpcAction::SetAutostart(*autostart));
                 }
+                autostart_resp.on_hover_text("开机登录桌面后自动静默启动并常驻系统托盘");
 
-                // Right anchored controls (Permanent, zero layout shift)
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(chassis)
-                            .color(theme::TEXT_MUTED)
-                            .size(11.0),
-                    );
-                    ui.add_space(8.0);
-                    ui.checkbox(minimize_to_tray, "关闭最小化到托盘")
-                        .on_hover_text("点击关闭窗口按钮时最小化到系统托盘，而非退出程序");
-                    ui.add_space(8.0);
+                ui.separator();
 
-                    let autostart_resp = ui.checkbox(autostart, "开机静默自启");
-                    if autostart_resp.changed() {
-                        let _ = action_tx.send(IpcAction::SetAutostart(*autostart));
-                    }
-                    autostart_resp.on_hover_text("开机登录桌面后自动静默启动并常驻系统托盘");
-                });
+                // 2. Left status / shortcut zone strictly bounded to remaining available width.
+                let left_w = (ui.available_width() - 4.0).max(80.0);
+                let zone_h = ui.available_height().max(22.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, zone_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+
+                        if let Some((ref msg, is_err, _)) = status_message {
+                            let (title, detail) = format_status_message(msg, *is_err);
+                            let (badge_bg, icon_name, icon_svg, title_color) = if *is_err {
+                                (
+                                    Color32::from_rgb(185, 28, 28),
+                                    "alert_triangle",
+                                    icons::SVG_ALERT_TRIANGLE,
+                                    Color32::from_rgb(254, 202, 202),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgb(8, 145, 178),
+                                    "check",
+                                    icons::SVG_CHECK,
+                                    Color32::WHITE,
+                                )
+                            };
+
+                            let badge_text = if *is_err { "执行失败" } else { "生效成功" };
+                            icons::render_badge(
+                                ui,
+                                badge_text,
+                                badge_bg,
+                                Color32::WHITE,
+                                Some((icon_name, icon_svg)),
+                            );
+                            ui.add_space(4.0);
+
+                            let close_btn = icons::render_icon_button(
+                                ui,
+                                RichText::new("关闭")
+                                    .color(Color32::from_rgb(203, 213, 225))
+                                    .size(10.5),
+                                "close",
+                                icons::SVG_CLOSE,
+                                Vec2::splat(10.0),
+                                Color32::from_rgb(203, 213, 225),
+                                true,
+                            );
+                            let close_clicked = close_btn.clicked();
+
+                            ui.add_space(4.0);
+                            let summary = match detail {
+                                Some(ref det) => format!("{title} • {det}"),
+                                None => title.clone(),
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&summary)
+                                        .color(title_color)
+                                        .size(11.5),
+                                )
+                                .truncate(true),
+                            )
+                            .on_hover_text(&summary);
+
+                            if close_clicked {
+                                *status_message = None;
+                            }
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "快捷键: [1] 狂暴  [2] 平衡  [3] 办公  [B] 强冷  [R/F5] 刷新  [Ctrl+Q] 退出",
+                                    )
+                                    .color(theme::TEXT_SECONDARY)
+                                    .size(11.5),
+                                )
+                                .truncate(true),
+                            );
+                        }
+                    },
+                );
             });
         });
 }
@@ -254,13 +286,15 @@ mod tests {
 
         // Phase 2 responses
         let (title, detail) = format_status_message("MUX mode set to 独显直连 (dgpu) (需重启电脑生效)", false);
-        assert!(title.contains("双显三模"));
-        assert!(detail.unwrap().contains("重启"));
+        assert_eq!(title, "已切换双显模式：独显直连");
+        assert!(detail.unwrap().contains("重启后生效"));
 
-        let (title, _) = format_status_message("Refresh rate set to 60 Hz", false);
-        assert!(title.contains("刷新率"));
+        let (title, detail) = format_status_message("Refresh rate set to 60 Hz", false);
+        assert_eq!(title, "主屏刷新率已切换至 60 Hz");
+        assert!(detail.is_none());
 
-        let (title, _) = format_status_message("Switch win-lock set to on", false);
-        assert!(title.contains("开关"));
+        let (title, detail) = format_status_message("Switch win-lock set to on", false);
+        assert_eq!(title, "Win 键锁定：已开启");
+        assert!(detail.is_none());
     }
 }

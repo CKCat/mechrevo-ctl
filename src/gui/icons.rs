@@ -65,7 +65,7 @@ pub fn render_badge(
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::symmetric(8.0, 2.5))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
                 if let Some((name, svg)) = icon {
                     render_svg(ui, name, svg, Vec2::splat(11.0), fg);
@@ -78,5 +78,30 @@ pub fn render_badge(
                 );
             });
         });
+}
+
+/// Renders an `egui::Button` containing an SVG icon on the left and text on the right.
+pub fn render_icon_button(
+    ui: &mut egui::Ui,
+    label: impl Into<egui::WidgetText>,
+    icon_name: &'static str,
+    icon_svg: &'static str,
+    icon_size: Vec2,
+    tint: Color32,
+    small: bool,
+) -> Response {
+    let uri = format!("bytes://mechrevo_icon_{icon_name}.svg");
+    let image = Image::from_bytes(uri, icon_svg.as_bytes())
+        .fit_to_exact_size(icon_size)
+        .tint(tint);
+    let mut btn = egui::Button::image_and_text(image, label);
+    if small {
+        btn = btn.small();
+    }
+    let resp = ui.add(btn);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
