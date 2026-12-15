@@ -16,6 +16,7 @@ $stageDir = Join-Path $OutDir 'mechrevo-ctl-windows-x64'
 $zipPath = Join-Path $OutDir 'mechrevo-ctl-windows-x64.zip'
 $releaseDir = Join-Path $repoRoot 'target\release'
 $driverSrc = Join-Path $repoRoot 'drivers\windows\UWACPIDriver'
+$iccSrc = Join-Path $repoRoot 'drivers\windows\ICCProfile'
 $iconSrc = Join-Path $repoRoot 'gui\controlcenter_MR.ico'
 $installScript = Join-Path $PSScriptRoot 'install.ps1'
 
@@ -72,6 +73,18 @@ foreach ($bin in $binaries) {
     Copy-Item -LiteralPath (Join-Path $releaseDir $bin) -Destination (Join-Path $stageDir $bin) -Force
 }
 Copy-Item -Path (Join-Path $driverSrc 'UWACPIDriver.*') -Destination (Join-Path $stageDir 'driver') -Force
+if (Test-Path -LiteralPath $iccSrc) {
+    $iccFiles = Get-ChildItem -LiteralPath $iccSrc -File -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Extension -in '.icm', '.icc') -and ($_.Length -gt 0)
+    }
+    if ($iccFiles) {
+        $stageIcc = Join-Path $stageDir 'icc'
+        New-Item -ItemType Directory -Path $stageIcc -Force | Out-Null
+        foreach ($f in $iccFiles) {
+            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $stageIcc $f.Name) -Force
+        }
+    }
+}
 if (Test-Path -LiteralPath $iconSrc) {
     Copy-Item -LiteralPath $iconSrc -Destination (Join-Path (Join-Path $stageDir 'gui') 'controlcenter_MR.ico') -Force
 }
@@ -113,7 +126,7 @@ MECHREVO Control Center (Rust Native) 离线安装包
    - 或在管理员 PowerShell 中运行: .\install.ps1 -Action Install
    - 安装脚本会自动：
      * 安装仓库内置的 WHQL 签名内核驱动 UWACPIDriver（如系统尚未安装）
-     * 备份出厂 ICC 校色文件并停用冲突的官方 GCUBridge 服务
+     * 备份/恢复出厂 ICC 校色文件并停用冲突的官方 GCUBridge 服务
      * 部署程序至 C:\Program Files\MechrevoCtl 并注册开机自启服务 MechrevoCtld
      * 在开始菜单创建「机械革命控制中心」快捷方式
 
@@ -130,6 +143,7 @@ MECHREVO Control Center (Rust Native) 离线安装包
    - mechrevo-ctl refresh [60|165]    # 查询或切换屏幕刷新率
    - mechrevo-ctl switch              # 查看/切换快速开关与设备开关
    - mechrevo-ctl sysinfo             # 按需查看 CPU/GPU/RAM/SSD SMART
+   - mechrevo-ctl color [status|preset|reset|icc] # 显示色彩增强与 ICC 校色管理
 '@
 [System.IO.File]::WriteAllText((Join-Path $stageDir 'README.txt'), $readmeTxt, [System.Text.UTF8Encoding]::new($false))
 

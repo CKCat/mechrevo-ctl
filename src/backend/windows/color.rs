@@ -1,6 +1,7 @@
 //! Windows display color enhancement (3x256 Gamma LUT + DWM Magnification saturation matrix)
 //! and WCS ICC monitor color profile management.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -231,6 +232,52 @@ pub struct IccProfileEntry {
     pub size_bytes: u64,
 }
 
+/// Scans candidate directories in priority order for non-empty `.icm`/`.icc` files,
+/// deduplicating by case-insensitive filename so higher-priority directories win.
+// Tested cross-platform on Linux (`mod tests`) even though production callers live under `#[cfg(windows)]`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn discover_icc_profiles_in_dirs(dirs: &[PathBuf]) -> Vec<IccProfileEntry> {
+    let mut seen_names = HashSet::new();
+    let mut results = Vec::new();
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if ext != "icm" && ext != "icc" {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() == 0 {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let key = name.to_ascii_lowercase();
+            if seen_names.insert(key) {
+                results.push(IccProfileEntry {
+                    name,
+                    path: path.to_string_lossy().to_string(),
+                    size_bytes: meta.len(),
+                });
+            }
+        }
+    }
+
+    results
+}
+
 fn raw_kelvin_rgb(kelvin: u32) -> (f32, f32, f32) {
     let temp = (kelvin.clamp(3500, 10000) as f32) / 100.0;
     let r = if temp <= 66.0 {
@@ -345,7 +392,6 @@ pub fn build_saturation_matrix(settings: &DisplayColorSettings) -> [f32; 25] {
 
 #[cfg(windows)]
 mod win_color {
-    use std::collections::HashSet;
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
@@ -473,7 +519,8 @@ mod win_color {
         }
     }
 
-    /// Enumerates non-empty `.icm`/`.icc` files from OEM backup, OEM directory, and Windows Color store.
+    /// Enumerates non-empty `.icm`/`.icc` files from OEM backup, bundled `icc` directory,
+    /// OEM install directory, and Windows Color store.
     pub fn discover_icc_profiles() -> Vec<IccProfileEntry> {
         let mut candidates = Vec::new();
 
@@ -481,6 +528,13 @@ mod win_color {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
         candidates.push(program_data.join("mechrevo").join("oem_backup").join("ICCProfile"));
+
+        if let Some(exe_icc) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("icc")))
+        {
+            candidates.push(exe_icc);
+        }
 
         candidates.push(PathBuf::from(
             r"C:\Program Files\OEM\机械革命电竞控制台\UniwillService\MyControlCenter\ICCProfile",
@@ -491,45 +545,7 @@ mod win_color {
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         candidates.push(sys_root.join("System32").join("spool").join("drivers").join("color"));
 
-        let mut seen_names = HashSet::new();
-        let mut results = Vec::new();
-
-        for dir in candidates {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if ext != "icm" && ext != "icc" {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                if meta.len() == 0 {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                let key = name.to_ascii_lowercase();
-                if seen_names.insert(key) {
-                    results.push(IccProfileEntry {
-                        name,
-                        path: path.to_string_lossy().to_string(),
-                        size_bytes: meta.len(),
-                    });
-                }
-            }
-        }
-
-        results
+        super::discover_icc_profiles_in_dirs(&candidates)
     }
 
     /// Finds the primary monitor `DeviceKey` using the two-stage `EnumDisplayDevicesW` flow.
@@ -883,5 +899,42 @@ mod tests {
         assert_eq!(loaded.preset, ColorPreset::Gaming);
         assert_eq!(loaded.saturation_percent, 120);
         assert!((loaded.gamma - 1.15).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_discover_icc_profiles_priority_filtering_and_dedup() {
+        let dir = tempdir().unwrap();
+        let dir_high = dir.path().join("high");
+        let dir_low = dir.path().join("low");
+        let missing_dir = dir.path().join("missing");
+        std::fs::create_dir_all(&dir_high).unwrap();
+        std::fs::create_dir_all(&dir_low).unwrap();
+
+        let high_icm = dir_high.join("TMA2031_B025AA6B68A9.icm");
+        std::fs::write(&high_icm, b"high-priority-profile").unwrap();
+        std::fs::write(dir_high.join("empty.icm"), b"").unwrap();
+        std::fs::write(dir_high.join("notes.txt"), b"not-a-profile").unwrap();
+
+        // Same name with different casing in lower-priority directory should be skipped.
+        std::fs::write(dir_low.join("tma2031_b025aa6b68a9.ICM"), b"low-priority-dup").unwrap();
+        let extra_icc = dir_low.join("ExtraDisplay.icc");
+        std::fs::write(&extra_icc, b"extra-icc-data").unwrap();
+
+        let found = discover_icc_profiles_in_dirs(&[dir_high, dir_low, missing_dir]);
+        assert_eq!(found.len(), 2, "Expected 2 valid deduplicated profiles, got {found:?}");
+
+        let first = found
+            .iter()
+            .find(|p| p.name == "TMA2031_B025AA6B68A9.icm")
+            .expect("High-priority TMA2031 profile should be present");
+        assert_eq!(PathBuf::from(&first.path), high_icm);
+        assert_eq!(first.size_bytes, b"high-priority-profile".len() as u64);
+
+        let second = found
+            .iter()
+            .find(|p| p.name == "ExtraDisplay.icc")
+            .expect("Lower-priority unique .icc profile should be present");
+        assert_eq!(PathBuf::from(&second.path), extra_icc);
+        assert_eq!(second.size_bytes, b"extra-icc-data".len() as u64);
     }
 }

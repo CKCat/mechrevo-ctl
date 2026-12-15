@@ -9,6 +9,8 @@ param(
 
     [string]$DriverDir = '',
 
+    [string]$IccDir = '',
+
     [switch]$SkipDriver,
 
     [switch]$SkipShortcut
@@ -47,14 +49,49 @@ function Backup-OemIccProfiles {
     param([string]$BackupRoot)
     $oemIccDir = 'C:\Program Files\OEM\机械革命电竞控制台\UniwillService\MyControlCenter\ICCProfile'
     if (Test-Path -LiteralPath $oemIccDir) {
-        $iccBackup = Join-Path $BackupRoot 'ICCProfile'
-        New-Item -ItemType Directory -Path $iccBackup -Force | Out-Null
-        $icmFiles = Get-ChildItem -LiteralPath $oemIccDir -Filter '*.icm' -File -ErrorAction SilentlyContinue
-        foreach ($f in $icmFiles) {
-            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $iccBackup $f.Name) -Force
+        $icmFiles = @(Get-ChildItem -LiteralPath $oemIccDir -File -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Extension -in '.icm', '.icc') -and ($_.Length -gt 0)
+        })
+        if ($icmFiles.Count -gt 0) {
+            $iccBackup = Join-Path $BackupRoot 'ICCProfile'
+            New-Item -ItemType Directory -Path $iccBackup -Force | Out-Null
+            foreach ($f in $icmFiles) {
+                Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $iccBackup $f.Name) -Force
+            }
+            Write-Host "[+] 已备份 $($icmFiles.Count) 个出厂 ICC 校色文件到 $iccBackup"
         }
-        Write-Host "[+] 已备份 $($icmFiles.Count) 个出厂 ICC 校色文件到 $iccBackup"
     }
+}
+
+function Restore-BundledIccProfiles {
+    param(
+        [string]$IccSourceDir,
+        [string]$BackupRoot,
+        [string]$InstallDir
+    )
+    if ([string]::IsNullOrWhiteSpace($IccSourceDir) -or (-not (Test-Path -LiteralPath $IccSourceDir))) {
+        return
+    }
+    $icmFiles = @(Get-ChildItem -LiteralPath $IccSourceDir -File -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Extension -in '.icm', '.icc') -and ($_.Length -gt 0)
+    })
+    if ($icmFiles.Count -eq 0) {
+        return
+    }
+
+    $destIcc = Join-Path $InstallDir 'icc'
+    $iccBackup = Join-Path $BackupRoot 'ICCProfile'
+    New-Item -ItemType Directory -Path $destIcc -Force | Out-Null
+    New-Item -ItemType Directory -Path $iccBackup -Force | Out-Null
+
+    foreach ($f in $icmFiles) {
+        Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $destIcc $f.Name) -Force
+        $backupFile = Join-Path $iccBackup $f.Name
+        if (-not (Test-Path -LiteralPath $backupFile) -or ((Get-Item -LiteralPath $backupFile).Length -eq 0)) {
+            Copy-Item -LiteralPath $f.FullName -Destination $backupFile -Force
+        }
+    }
+    Write-Host "[+] 已部署 $($icmFiles.Count) 个内置 ICC 校色文件到 $destIcc 及 $iccBackup"
 }
 
 function Resolve-DefaultPaths {
@@ -73,6 +110,15 @@ function Resolve-DefaultPaths {
             $script:DriverDir = Join-Path $PSScriptRoot 'driver'
         } else {
             $script:DriverDir = Join-Path (Join-Path $PSScriptRoot '..\..') 'drivers\windows\UWACPIDriver'
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($script:IccDir)) {
+        $localIcc = Join-Path $PSScriptRoot 'icc'
+        if (Test-Path -LiteralPath $localIcc) {
+            $script:IccDir = $localIcc
+        } else {
+            $script:IccDir = Join-Path (Join-Path $PSScriptRoot '..\..') 'drivers\windows\ICCProfile'
         }
     }
 }
@@ -215,6 +261,7 @@ if (Test-Path -LiteralPath $DriverDir) {
     New-Item -ItemType Directory -Path $destDrv -Force | Out-Null
     Copy-Item -Path (Join-Path $DriverDir 'UWACPIDriver.*') -Destination $destDrv -Force
 }
+Restore-BundledIccProfiles -IccSourceDir $IccDir -BackupRoot (Join-Path $programData 'mechrevo\oem_backup') -InstallDir $InstallDir
 Write-Host "[+] 已部署程序文件至 $InstallDir"
 
 # 5. Register/update Windows Service with auto-restart failure policy
