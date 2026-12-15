@@ -1,0 +1,887 @@
+//! Windows display color enhancement (3x256 Gamma LUT + DWM Magnification saturation matrix)
+//! and WCS ICC monitor color profile management.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{MechrevoError, Result};
+
+/// Preset display color modes ported from the official Control Center.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorPreset {
+    Standard,
+    Vivid,
+    Gaming,
+    Movie,
+    Reading,
+    Custom,
+}
+
+impl ColorPreset {
+    pub fn display_zh(self) -> &'static str {
+        match self {
+            Self::Standard => "标准默认",
+            Self::Vivid => "多彩模式",
+            Self::Gaming => "游戏模式",
+            Self::Movie => "电影模式",
+            Self::Reading => "阅读护眼",
+            Self::Custom => "自定义模式",
+        }
+    }
+
+    pub fn as_slug(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Vivid => "vivid",
+            Self::Gaming => "gaming",
+            Self::Movie => "movie",
+            Self::Reading => "reading",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl fmt::Display for ColorPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_zh())
+    }
+}
+
+impl FromStr for ColorPreset {
+    type Err = MechrevoError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" | "default" => Ok(Self::Standard),
+            "vivid" | "colorful" => Ok(Self::Vivid),
+            "gaming" | "game" => Ok(Self::Gaming),
+            "movie" | "video" | "cinema" => Ok(Self::Movie),
+            "reading" | "read" | "eyecare" => Ok(Self::Reading),
+            "custom" => Ok(Self::Custom),
+            other => Err(MechrevoError::InvalidParameter(format!(
+                "Unknown color preset '{other}': expected standard, vivid, gaming, movie, reading, or custom"
+            ))),
+        }
+    }
+}
+
+/// Persisted display color enhancement settings (Session 1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DisplayColorSettings {
+    pub enabled: bool,
+    pub preset: ColorPreset,
+    /// Brightness offset in `[-50, 50]` (0 = neutral).
+    pub brightness: i32,
+    /// Color temperature in Kelvin (`3500..=10000`, `6500` = neutral D65).
+    pub color_temp_k: u32,
+    /// Color saturation percentage (`0..=200`, `100` = neutral).
+    pub saturation_percent: u32,
+    /// Display gamma exponent (`0.50..=2.50`, `1.00` = neutral).
+    pub gamma: f32,
+    /// Red channel gain percentage (`50..=150`, `100` = neutral).
+    pub red_percent: u32,
+    /// Green channel gain percentage (`50..=150`, `100` = neutral).
+    pub green_percent: u32,
+    /// Blue channel gain percentage (`50..=150`, `100` = neutral).
+    pub blue_percent: u32,
+}
+
+impl Default for DisplayColorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: ColorPreset::Standard,
+            brightness: 0,
+            color_temp_k: 6500,
+            saturation_percent: 100,
+            gamma: 1.0,
+            red_percent: 100,
+            green_percent: 100,
+            blue_percent: 100,
+        }
+    }
+}
+
+impl DisplayColorSettings {
+    pub fn apply_preset(&mut self, preset: ColorPreset) {
+        match preset {
+            ColorPreset::Standard => {
+                *self = Self::default();
+            }
+            ColorPreset::Vivid => {
+                self.enabled = true;
+                self.preset = ColorPreset::Vivid;
+                self.brightness = 4;
+                self.color_temp_k = 6500;
+                self.saturation_percent = 125;
+                self.gamma = 1.05;
+                self.red_percent = 100;
+                self.green_percent = 100;
+                self.blue_percent = 100;
+            }
+            ColorPreset::Gaming => {
+                self.enabled = true;
+                self.preset = ColorPreset::Gaming;
+                self.brightness = 8;
+                self.color_temp_k = 6800;
+                self.saturation_percent = 120;
+                self.gamma = 1.15;
+                self.red_percent = 100;
+                self.green_percent = 100;
+                self.blue_percent = 100;
+            }
+            ColorPreset::Movie => {
+                self.enabled = true;
+                self.preset = ColorPreset::Movie;
+                self.brightness = 2;
+                self.color_temp_k = 6200;
+                self.saturation_percent = 115;
+                self.gamma = 1.08;
+                self.red_percent = 100;
+                self.green_percent = 100;
+                self.blue_percent = 100;
+            }
+            ColorPreset::Reading => {
+                self.enabled = true;
+                self.preset = ColorPreset::Reading;
+                self.brightness = -5;
+                self.color_temp_k = 4800;
+                self.saturation_percent = 90;
+                self.gamma = 1.0;
+                self.red_percent = 100;
+                self.green_percent = 96;
+                self.blue_percent = 82;
+            }
+            ColorPreset::Custom => {
+                self.enabled = true;
+                self.preset = ColorPreset::Custom;
+            }
+        }
+    }
+
+    pub fn clamped(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            preset: self.preset,
+            brightness: self.brightness.clamp(-50, 50),
+            color_temp_k: self.color_temp_k.clamp(3500, 10000),
+            saturation_percent: self.saturation_percent.clamp(0, 200),
+            gamma: self.gamma.clamp(0.50, 2.50),
+            red_percent: self.red_percent.clamp(50, 150),
+            green_percent: self.green_percent.clamp(50, 150),
+            blue_percent: self.blue_percent.clamp(50, 150),
+        }
+    }
+
+    pub fn default_path() -> PathBuf {
+        #[cfg(windows)]
+        {
+            let base = std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            base.join("mechrevo").join("display_color.json")
+        }
+        #[cfg(not(windows))]
+        {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+                .unwrap_or_else(|| PathBuf::from("."));
+            base.join("mechrevo").join("display_color.json")
+        }
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .map(|s| s.clamped())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(&self.clamped()).map_err(|e| {
+            MechrevoError::HardwareInterface(format!("Failed to serialize color settings: {e}"))
+        })?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    pub fn load_default() -> Self {
+        Self::load_from(&Self::default_path())
+    }
+
+    pub fn save_default(&self) -> Result<()> {
+        self.save_to(&Self::default_path())
+    }
+}
+
+/// Discovered ICC/ICM color profile file on disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IccProfileEntry {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+fn raw_kelvin_rgb(kelvin: u32) -> (f32, f32, f32) {
+    let temp = (kelvin.clamp(3500, 10000) as f32) / 100.0;
+    let r = if temp <= 66.0 {
+        255.0
+    } else {
+        (329.698_73 * (temp - 60.0).powf(-0.133_204_76)).clamp(0.0, 255.0)
+    };
+    let g = if temp <= 66.0 {
+        (99.470_8 * temp.ln() - 161.119_57).clamp(0.0, 255.0)
+    } else {
+        (288.122_16 * (temp - 60.0).powf(-0.075_514_846)).clamp(0.0, 255.0)
+    };
+    let b = if temp >= 66.0 {
+        255.0
+    } else if temp <= 19.0 {
+        0.0
+    } else {
+        (138.517_73 * (temp - 10.0).ln() - 305.044_8).clamp(0.0, 255.0)
+    };
+    (r / 255.0, g / 255.0, b / 255.0)
+}
+
+/// Converts color temperature in Kelvin (`3500..=10000`) to normalized RGB multipliers,
+/// anchored strictly at `(1.0, 1.0, 1.0)` for `6500K`.
+pub fn kelvin_to_rgb_gains(kelvin: u32) -> (f32, f32, f32) {
+    let clamped = kelvin.clamp(3500, 10000);
+    if clamped == 6500 {
+        return (1.0, 1.0, 1.0);
+    }
+    let (r65, g65, b65) = raw_kelvin_rgb(6500);
+    let (r, g, b) = raw_kelvin_rgb(clamped);
+    let rn = r / r65.max(0.01);
+    let gn = g / g65.max(0.01);
+    let bn = b / b65.max(0.01);
+    let peak = rn.max(gn).max(bn).max(0.001);
+    (rn / peak, gn / peak, bn / peak)
+}
+
+/// Builds a 3x256 16-bit RGB Gamma LUT (`[R, G, B][0..256]`) suitable for `SetDeviceGammaRamp`.
+pub fn build_gamma_ramp(settings: &DisplayColorSettings) -> [[u16; 256]; 3] {
+    if !settings.enabled {
+        let mut linear = [[0u16; 256]; 3];
+        for (i, slot) in linear[0].iter_mut().enumerate() {
+            *slot = u16::try_from(i * 257).unwrap_or(u16::MAX);
+        }
+        linear[1] = linear[0];
+        linear[2] = linear[0];
+        return linear;
+    }
+
+    let s = settings.clamped();
+    let bright_offset = (s.brightness as f32) * 0.004; // Safe [-0.20, +0.20] range
+    let inv_gamma = 1.0 / s.gamma;
+    let (kt_r, kt_g, kt_b) = kelvin_to_rgb_gains(s.color_temp_k);
+    let gains = [
+        kt_r * (s.red_percent as f32 / 100.0),
+        kt_g * (s.green_percent as f32 / 100.0),
+        kt_b * (s.blue_percent as f32 / 100.0),
+    ];
+
+    let mut ramp = [[0u16; 256]; 3];
+    for (ch, gain) in gains.iter().enumerate() {
+        let mut prev = 0u16;
+        for i in 0..256usize {
+            let x = (i as f32) / 255.0;
+            let gamma_ed = x.powf(inv_gamma);
+            let mapped = (gamma_ed * (*gain) + bright_offset).clamp(0.0, 1.0);
+            let raw_u16 = (mapped * 65535.0).round();
+            let clamped = (raw_u16 as u32).min(u32::from(u16::MAX)) as u16;
+            // Enforce monotonic non-decreasing LUT to avoid GDI driver rejection.
+            let val = clamped.max(prev);
+            ramp[ch][i] = val;
+            prev = val;
+        }
+    }
+    ramp
+}
+
+/// Builds a 5x5 row-major `MAGCOLOREFFECT` matrix for full-screen DWM saturation adjustment.
+pub fn build_saturation_matrix(settings: &DisplayColorSettings) -> [f32; 25] {
+    let identity = [
+        1.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    if !settings.enabled {
+        return identity;
+    }
+
+    let sat_pct = settings.saturation_percent.clamp(0, 200);
+    if sat_pct == 100 {
+        return identity;
+    }
+
+    // Rec.709 luminance weights for row-vector multiplication (`out = in * M`).
+    let s = (sat_pct as f32) / 100.0;
+    let inv = 1.0 - s;
+    let r_w = 0.2126 * inv;
+    let g_w = 0.7152 * inv;
+    let b_w = 0.0722 * inv;
+
+    [
+        r_w + s, r_w,     r_w,     0.0, 0.0, //
+        g_w,     g_w + s, g_w,     0.0, 0.0, //
+        b_w,     b_w,     b_w + s, 0.0, 0.0, //
+        0.0,     0.0,     0.0,     1.0, 0.0, //
+        0.0,     0.0,     0.0,     0.0, 1.0,
+    ]
+}
+
+#[cfg(windows)]
+mod win_color {
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use windows_sys::Win32::Foundation::{FALSE, GetLastError, HWND, TRUE};
+    use windows_sys::Win32::Graphics::Gdi::{
+        DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MULTI_DRIVER,
+        DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, EnumDisplayDevicesW, GetDC, HDC,
+        ReleaseDC,
+    };
+    use windows_sys::Win32::UI::ColorSystem::{
+        CPT_ICC, CPST_NONE, CPST_RGB_WORKING_SPACE, InstallColorProfileW, SetDeviceGammaRamp,
+        WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER, WcsAssociateColorProfileWithDevice,
+        WcsDisassociateColorProfileFromDevice, WcsGetDefaultColorProfile,
+        WcsGetDefaultColorProfileSize, WcsSetCalibrationManagementState,
+        WcsSetDefaultColorProfile, WcsSetUsePerUserProfiles,
+    };
+    use windows_sys::Win32::UI::Magnification::{
+        MAGCOLOREFFECT, MagInitialize, MagSetFullscreenColorEffect, MagUninitialize,
+    };
+
+    use crate::error::{MechrevoError, Result};
+
+    use super::{
+        DisplayColorSettings, IccProfileEntry, build_gamma_ramp, build_saturation_matrix,
+    };
+
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
+    const CLASS_MONITOR: u32 = 0x6D6E_7472; // 'mntr'
+
+    static MAG_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+    struct OwnedScreenDc(HDC);
+
+    impl Drop for OwnedScreenDc {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was acquired via `GetDC(null_mut())`.
+                unsafe {
+                    ReleaseDC(null_mut() as HWND, self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn utf16_slice_to_string(slice: &[u16]) -> String {
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        String::from_utf16_lossy(&slice[..end]).trim().to_string()
+    }
+
+    fn apply_saturation_effect(settings: &DisplayColorSettings) -> Result<()> {
+        let needs_non_identity = settings.enabled && settings.saturation_percent != 100;
+        if !needs_non_identity && !MAG_INITIALIZED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        if !MAG_INITIALIZED.load(Ordering::Relaxed) {
+            // SAFETY: Initializes Windows Magnification API once for the desktop session.
+            if unsafe { MagInitialize() } == FALSE {
+                return Err(MechrevoError::HardwareInterface(
+                    "MagInitialize failed (desktop compositor unavailable)".to_string(),
+                ));
+            }
+            MAG_INITIALIZED.store(true, Ordering::Relaxed);
+        }
+
+        let effect = MAGCOLOREFFECT {
+            transform: build_saturation_matrix(settings),
+        };
+        // SAFETY: `effect` is an initialized 5x5 `MAGCOLOREFFECT`.
+        if unsafe { MagSetFullscreenColorEffect(&raw const effect) } == FALSE {
+            // SAFETY: Reads last error from `MagSetFullscreenColorEffect`.
+            let err = unsafe { GetLastError() };
+            return Err(MechrevoError::HardwareInterface(format!(
+                "MagSetFullscreenColorEffect failed (Win32 error {err})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Applies 3x256 GDI Gamma LUT and DWM fullscreen saturation matrix in Session 1.
+    pub fn apply_display_color(settings: &DisplayColorSettings) -> Result<()> {
+        // SAFETY: Passing null HWND retrieves the primary display screen DC.
+        let dc = OwnedScreenDc(unsafe { GetDC(null_mut()) });
+        if dc.0.is_null() {
+            return Err(MechrevoError::HardwareInterface(
+                "GetDC(NULL) failed when applying display color".to_string(),
+            ));
+        }
+
+        let ramp = build_gamma_ramp(settings);
+        // SAFETY: `ramp` is a contiguous 3x256 `[u16; 256]` Gamma LUT required by `SetDeviceGammaRamp`.
+        let ok = unsafe { SetDeviceGammaRamp(dc.0, ramp.as_ptr().cast::<c_void>()) };
+        if ok == FALSE {
+            // SAFETY: Reads error set by `SetDeviceGammaRamp`.
+            let err = unsafe { GetLastError() };
+            return Err(MechrevoError::HardwareInterface(format!(
+                "SetDeviceGammaRamp failed (Win32 error {err}); ensure display supports 16-bit gamma LUT"
+            )));
+        }
+
+        if let Err(e) = apply_saturation_effect(settings) {
+            tracing::warn!("Display saturation effect skipped: {}", e);
+        }
+        Ok(())
+    }
+
+    /// Restores neutral fullscreen color effect and releases Magnification API resources on exit.
+    pub fn shutdown_display_color_effects() {
+        if MAG_INITIALIZED.swap(false, Ordering::Relaxed) {
+            let neutral = DisplayColorSettings::default();
+            let effect = MAGCOLOREFFECT {
+                transform: build_saturation_matrix(&neutral),
+            };
+            // SAFETY: Resetting fullscreen effect to identity before uninitializing Magnification.
+            unsafe {
+                let _ = MagSetFullscreenColorEffect(&raw const effect);
+                let _ = MagUninitialize();
+            }
+        }
+    }
+
+    /// Enumerates non-empty `.icm`/`.icc` files from OEM backup, OEM directory, and Windows Color store.
+    pub fn discover_icc_profiles() -> Vec<IccProfileEntry> {
+        let mut candidates = Vec::new();
+
+        let program_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        candidates.push(program_data.join("mechrevo").join("oem_backup").join("ICCProfile"));
+
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\OEM\机械革命电竞控制台\UniwillService\MyControlCenter\ICCProfile",
+        ));
+
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        candidates.push(sys_root.join("System32").join("spool").join("drivers").join("color"));
+
+        let mut seen_names = HashSet::new();
+        let mut results = Vec::new();
+
+        for dir in candidates {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext != "icm" && ext != "icc" {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.len() == 0 {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let key = name.to_ascii_lowercase();
+                if seen_names.insert(key) {
+                    results.push(IccProfileEntry {
+                        name,
+                        path: path.to_string_lossy().to_string(),
+                        size_bytes: meta.len(),
+                    });
+                }
+            }
+        }
+
+        results
+    }
+
+    /// Finds the primary monitor `DeviceKey` using the two-stage `EnumDisplayDevicesW` flow.
+    pub fn get_primary_monitor_device_key() -> Option<String> {
+        let mut adapter_idx: u32 = 0;
+        let mut primary_adapter_name: Option<String> = None;
+
+        loop {
+            // SAFETY: `DISPLAY_DEVICEW` is a POD Win32 struct.
+            let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            dd.cb = u32::try_from(std::mem::size_of::<DISPLAY_DEVICEW>()).ok()?;
+            // SAFETY: Enumerating primary display adapter.
+            if unsafe {
+                EnumDisplayDevicesW(
+                    null(),
+                    adapter_idx,
+                    &raw mut dd,
+                    EDD_GET_DEVICE_INTERFACE_NAME,
+                )
+            } == FALSE
+            {
+                break;
+            }
+            adapter_idx = adapter_idx.saturating_add(1);
+            let required = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE;
+            if (dd.StateFlags & required) == required {
+                primary_adapter_name = Some(utf16_slice_to_string(&dd.DeviceName));
+                break;
+            }
+        }
+
+        let adapter_name = primary_adapter_name?;
+        let adapter_w = to_wide_null(&adapter_name);
+        let mut mon_idx: u32 = 0;
+        loop {
+            // SAFETY: `DISPLAY_DEVICEW` is a POD Win32 struct.
+            let mut mon: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            mon.cb = u32::try_from(std::mem::size_of::<DISPLAY_DEVICEW>()).ok()?;
+            // SAFETY: Enumerating attached monitors on `adapter_w`.
+            if unsafe {
+                EnumDisplayDevicesW(
+                    adapter_w.as_ptr(),
+                    mon_idx,
+                    &raw mut mon,
+                    EDD_GET_DEVICE_INTERFACE_NAME,
+                )
+            } == FALSE
+            {
+                break;
+            }
+            mon_idx = mon_idx.saturating_add(1);
+            let flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_MULTI_DRIVER;
+            if (mon.StateFlags & flags) == flags {
+                let key = utf16_slice_to_string(&mon.DeviceKey);
+                if !key.is_empty() {
+                    return Some(key);
+                }
+            }
+        }
+
+        None
+    }
+
+    fn query_wcs_default_for_subtype(device_w: &[u16], subtype: i32) -> Option<String> {
+        let mut cb_bytes: u32 = 0;
+        // SAFETY: Probing required UTF-16 buffer size for `WcsGetDefaultColorProfile`.
+        let ok1 = unsafe {
+            WcsGetDefaultColorProfileSize(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                device_w.as_ptr(),
+                CPT_ICC,
+                subtype,
+                0,
+                &raw mut cb_bytes,
+            )
+        };
+        if ok1 == FALSE || cb_bytes < 2 || cb_bytes > 2048 {
+            return None;
+        }
+        let word_len = usize::try_from(cb_bytes).ok()?.div_ceil(2);
+        let mut buf = vec![0u16; word_len];
+        // SAFETY: `buf` has capacity >= `cb_bytes` bytes.
+        let ok2 = unsafe {
+            WcsGetDefaultColorProfile(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                device_w.as_ptr(),
+                CPT_ICC,
+                subtype,
+                0,
+                cb_bytes,
+                buf.as_mut_ptr(),
+            )
+        };
+        if ok2 == FALSE {
+            return None;
+        }
+        let name = utf16_slice_to_string(&buf);
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    /// Queries the currently active default ICC profile name for the primary monitor.
+    pub fn get_active_monitor_icc_profile() -> Option<String> {
+        let dev_key = get_primary_monitor_device_key()?;
+        let dev_w = to_wide_null(&dev_key);
+        query_wcs_default_for_subtype(&dev_w, CPST_NONE)
+            .or_else(|| query_wcs_default_for_subtype(&dev_w, CPST_RGB_WORKING_SPACE))
+    }
+
+    /// Installs (if external), associates, and sets a `.icm`/`.icc` file as the primary monitor's WCS profile.
+    pub fn apply_icc_profile(path: &Path) -> Result<String> {
+        if !path.is_file() {
+            return Err(MechrevoError::InvalidParameter(format!(
+                "ICC profile file not found: {}",
+                path.display()
+            )));
+        }
+        let meta = std::fs::metadata(path)?;
+        if meta.len() == 0 {
+            return Err(MechrevoError::InvalidParameter(format!(
+                "Refusing empty 0-byte ICC profile: {}",
+                path.display()
+            )));
+        }
+
+        let dev_key = get_primary_monitor_device_key().ok_or_else(|| {
+            MechrevoError::HardwareInterface("No active primary monitor DeviceKey found".to_string())
+        })?;
+        let dev_w = to_wide_null(&dev_key);
+
+        let full_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let full_str = full_path.to_string_lossy();
+        let clean_full = full_str.strip_prefix(r"\\?\").unwrap_or(&full_str);
+        let full_w = to_wide_null(clean_full);
+
+        // Best-effort install into Windows color store (ignore failure if already registered or unprivileged for system copy).
+        // SAFETY: `full_w` is NUL-terminated UTF-16 path.
+        unsafe {
+            let _ = InstallColorProfileW(null(), full_w.as_ptr());
+            let _ = WcsSetUsePerUserProfiles(dev_w.as_ptr(), CLASS_MONITOR, TRUE);
+        }
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| MechrevoError::InvalidParameter("Invalid ICC filename".to_string()))?;
+        let name_w = to_wide_null(file_name);
+
+        // Try associating by filename in color store first, then fall back to full path.
+        // SAFETY: `name_w` / `full_w` and `dev_w` are valid NUL-terminated UTF-16 strings.
+        let assoc_ok = unsafe {
+            WcsAssociateColorProfileWithDevice(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                name_w.as_ptr(),
+                dev_w.as_ptr(),
+            ) != FALSE
+                || WcsAssociateColorProfileWithDevice(
+                    WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                    full_w.as_ptr(),
+                    dev_w.as_ptr(),
+                ) != FALSE
+        };
+        if !assoc_ok {
+            // SAFETY: Reads last error from `WcsAssociateColorProfileWithDevice`.
+            let err = unsafe { GetLastError() };
+            return Err(MechrevoError::HardwareInterface(format!(
+                "WcsAssociateColorProfileWithDevice('{file_name}') failed (Win32 error {err})"
+            )));
+        }
+
+        // SAFETY: Sets `file_name` as the per-user default ICC profile for the primary monitor.
+        let set_ok = unsafe {
+            WcsSetDefaultColorProfile(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                dev_w.as_ptr(),
+                CPT_ICC,
+                CPST_NONE,
+                0,
+                name_w.as_ptr(),
+            ) != FALSE
+                || WcsSetDefaultColorProfile(
+                    WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                    dev_w.as_ptr(),
+                    CPT_ICC,
+                    CPST_RGB_WORKING_SPACE,
+                    0,
+                    name_w.as_ptr(),
+                ) != FALSE
+        };
+        if !set_ok {
+            // SAFETY: Reads last error from `WcsSetDefaultColorProfile`.
+            let err = unsafe { GetLastError() };
+            return Err(MechrevoError::HardwareInterface(format!(
+                "WcsSetDefaultColorProfile('{file_name}') failed (Win32 error {err})"
+            )));
+        }
+
+        // Best-effort enable WCS calibration loader; requires elevation on some builds.
+        // SAFETY: `TRUE` enables WCS calibration management state.
+        unsafe {
+            let _ = WcsSetCalibrationManagementState(TRUE);
+        }
+
+        Ok(file_name.to_string())
+    }
+
+    /// Disassociates an ICC profile from the primary monitor (per-user WCS scope).
+    pub fn clear_icc_profile(profile_name: &str) -> Result<()> {
+        let dev_key = get_primary_monitor_device_key().ok_or_else(|| {
+            MechrevoError::HardwareInterface("No active primary monitor DeviceKey found".to_string())
+        })?;
+        let dev_w = to_wide_null(&dev_key);
+        let name_w = to_wide_null(profile_name);
+        // SAFETY: `name_w` and `dev_w` are NUL-terminated UTF-16 strings.
+        let ok = unsafe {
+            WcsDisassociateColorProfileFromDevice(
+                WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                name_w.as_ptr(),
+                dev_w.as_ptr(),
+            )
+        };
+        if ok == FALSE {
+            // SAFETY: Reads last error from `WcsDisassociateColorProfileFromDevice`.
+            let err = unsafe { GetLastError() };
+            return Err(MechrevoError::HardwareInterface(format!(
+                "WcsDisassociateColorProfileFromDevice('{profile_name}') failed (Win32 error {err})"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub use win_color::{
+    apply_display_color, apply_icc_profile, clear_icc_profile, discover_icc_profiles,
+    get_active_monitor_icc_profile, shutdown_display_color_effects,
+};
+
+#[cfg(not(windows))]
+pub fn apply_display_color(_settings: &DisplayColorSettings) -> Result<()> {
+    Err(MechrevoError::HardwareInterface(
+        "Windows display color calibration is only supported on Windows".to_string(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn shutdown_display_color_effects() {}
+
+#[cfg(not(windows))]
+pub fn discover_icc_profiles() -> Vec<IccProfileEntry> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn get_active_monitor_icc_profile() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn apply_icc_profile(_path: &Path) -> Result<String> {
+    Err(MechrevoError::HardwareInterface(
+        "WCS ICC profile management is only supported on Windows".to_string(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn clear_icc_profile(_profile_name: &str) -> Result<()> {
+    Err(MechrevoError::HardwareInterface(
+        "WCS ICC profile management is only supported on Windows".to_string(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn test_kelvin_to_rgb_gains_neutral_warm_and_cool() {
+        assert_eq!(kelvin_to_rgb_gains(6500), (1.0, 1.0, 1.0));
+
+        let (rw, gw, bw) = kelvin_to_rgb_gains(4800);
+        assert!(rw >= gw && gw > bw, "Warm 4800K must attenuate blue: ({rw}, {gw}, {bw})");
+
+        let (rc, gc, bc) = kelvin_to_rgb_gains(9000);
+        assert!(bc >= gc && gc > rc, "Cool 9000K must attenuate red: ({rc}, {gc}, {bc})");
+    }
+
+    #[test]
+    fn test_build_gamma_ramp_disabled_vs_enabled_monotonic() {
+        let mut settings = DisplayColorSettings::default();
+        let linear = build_gamma_ramp(&settings);
+        assert_eq!(linear[0][0], 0);
+        assert_eq!(linear[0][1], 257);
+        assert_eq!(linear[0][255], 65535);
+        assert_eq!(linear[1], linear[0]);
+        assert_eq!(linear[2], linear[0]);
+
+        settings.apply_preset(ColorPreset::Reading);
+        let reading = build_gamma_ramp(&settings);
+        for (ch, lut) in reading.iter().enumerate() {
+            assert!(
+                lut.windows(2).all(|w| w[0] <= w[1]),
+                "Gamma ramp channel {ch} must be monotonically non-decreasing"
+            );
+        }
+        // Reading mode warms the white point: Red white-end > Blue white-end.
+        assert!(reading[0][255] > reading[2][255]);
+
+        // Higher gamma raises midtones (i=128) compared to default when neutral.
+        let mut g_high = DisplayColorSettings {
+            enabled: true,
+            gamma: 1.5,
+            ..DisplayColorSettings::default()
+        };
+        let high_ramp = build_gamma_ramp(&g_high);
+        assert!(high_ramp[0][128] > linear[0][128]);
+        g_high.gamma = 0.7;
+        let low_ramp = build_gamma_ramp(&g_high);
+        assert!(low_ramp[0][128] < linear[0][128]);
+    }
+
+    #[test]
+    fn test_build_saturation_matrix_identity_and_grayscale() {
+        let mut settings = DisplayColorSettings::default();
+        let id = build_saturation_matrix(&settings);
+        assert_eq!(id[0], 1.0);
+        assert_eq!(id[1], 0.0);
+        assert_eq!(id[6], 1.0);
+        assert_eq!(id[12], 1.0);
+
+        settings.enabled = true;
+        settings.saturation_percent = 0;
+        let gray = build_saturation_matrix(&settings);
+        // R/G/B luminance column sum must equal 1.0
+        let col_sum = gray[0] + gray[5] + gray[10];
+        assert!((col_sum - 1.0).abs() < 1e-4, "Grayscale sum={col_sum}");
+        assert!((gray[0] - gray[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_display_color_settings_persistence() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("display_color.json");
+        let mut settings = DisplayColorSettings::default();
+        settings.apply_preset(ColorPreset::Gaming);
+        settings.save_to(&path).unwrap();
+
+        let loaded = DisplayColorSettings::load_from(&path);
+        assert!(loaded.enabled);
+        assert_eq!(loaded.preset, ColorPreset::Gaming);
+        assert_eq!(loaded.saturation_percent, 120);
+        assert!((loaded.gamma - 1.15).abs() < 1e-5);
+    }
+}

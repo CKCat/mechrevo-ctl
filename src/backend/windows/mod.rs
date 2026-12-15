@@ -1,5 +1,6 @@
 //! Windows hardware backend powered by `UWACPIDriver.sys` (`\\.\ACPIDriver`) and native Win32 APIs.
 
+pub mod color;
 pub mod devices;
 pub mod display;
 pub mod ec_transport;
