@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
+use crate::backend::windows::color::{self, DisplayColorSettings, IccProfileEntry};
 use crate::backend::windows::display::{DisplayPrefs, DisplayRefreshInfo, RefreshPolicy};
 use crate::backend::{HardwareSwitchesState, MuxMode, SystemHardwareInfo};
 use crate::daemon::SystemInfoReport;
@@ -13,6 +14,7 @@ use crate::daemon::SystemInfoReport;
 use super::autostart::is_autostart_enabled;
 use super::components::battery::render_battery_section;
 use super::components::cooling::render_cooling_section;
+use super::components::display_color::render_display_color_tab;
 use super::components::general::render_general_tab;
 use super::components::keyboard::render_keyboard_section;
 use super::components::profile_cards::render_profile_section;
@@ -30,6 +32,7 @@ use super::worker::{spawn_worker, IpcAction, IpcResult, WorkerChannels};
 enum GuiTab {
     Performance,
     General,
+    DisplayColor,
     SysInfo,
 }
 
@@ -46,11 +49,16 @@ pub struct MechrevoGuiApp {
     is_loading: bool,
     active_tab: GuiTab,
     phase2_loaded_once: bool,
+    color_loaded_once: bool,
     mux_mode: Option<MuxMode>,
     mux_error: Option<String>,
     switches: HardwareSwitchesState,
     display_info: Option<DisplayRefreshInfo>,
     display_prefs: DisplayPrefs,
+    color_settings: DisplayColorSettings,
+    active_icc: Option<String>,
+    icc_profiles: Vec<IccProfileEntry>,
+    selected_icc_idx: usize,
     detailed_sysinfo: Option<SystemHardwareInfo>,
     sysinfo_loading: bool,
     last_ac_online: Option<bool>,
@@ -115,6 +123,11 @@ impl MechrevoGuiApp {
             let _ = action_tx.send(IpcAction::FetchPhase2State);
         }
 
+        let color_settings = DisplayColorSettings::load_default();
+        if color_settings.enabled {
+            let _ = action_tx.send(IpcAction::ApplyDisplayColor(color_settings.clone()));
+        }
+
         let brand_logo = icons::load_app_logo_rgba().and_then(|(rgba, w, h)| {
             let w_usize = usize::try_from(w).ok()?;
             let h_usize = usize::try_from(h).ok()?;
@@ -139,11 +152,16 @@ impl MechrevoGuiApp {
             is_loading: false,
             active_tab: GuiTab::Performance,
             phase2_loaded_once: false,
+            color_loaded_once: false,
             mux_mode: None,
             mux_error: None,
             switches: HardwareSwitchesState::default(),
             display_info: None,
             display_prefs,
+            color_settings,
+            active_icc: None,
+            icc_profiles: Vec::new(),
+            selected_icc_idx: 0,
             detailed_sysinfo: None,
             sysinfo_loading: false,
             last_ac_online: None,
@@ -167,6 +185,7 @@ impl MechrevoGuiApp {
     }
 
     fn shutdown_tray(&self) {
+        color::shutdown_display_color_effects();
         if let Ok(mut guard) = self.tray_handle.lock() {
             if let Some(handle) = guard.take() {
                 handle.shutdown();
@@ -288,6 +307,22 @@ impl eframe::App for MechrevoGuiApp {
                 IpcResult::DetailedSysInfo(hw) => {
                     self.sysinfo_loading = false;
                     self.detailed_sysinfo = Some(*hw);
+                }
+                IpcResult::ColorState {
+                    active_icc,
+                    icc_profiles,
+                } => {
+                    self.color_loaded_once = true;
+                    if let Some(ref cur) = active_icc {
+                        if let Some(pos) = icc_profiles
+                            .iter()
+                            .position(|p| p.name.eq_ignore_ascii_case(cur))
+                        {
+                            self.selected_icc_idx = pos;
+                        }
+                    }
+                    self.active_icc = active_icc;
+                    self.icc_profiles = icc_profiles;
                 }
                 IpcResult::ActionResponse { success, message } => {
                     self.status_message = Some((message, !success, Instant::now()));
@@ -434,6 +469,7 @@ impl eframe::App for MechrevoGuiApp {
                     let tabs = [
                         (GuiTab::Performance, "性能与散热"),
                         (GuiTab::General, "常规与设备"),
+                        (GuiTab::DisplayColor, "显示色彩"),
                         (GuiTab::SysInfo, "系统信息"),
                     ];
                     for (tab, label) in tabs {
@@ -449,6 +485,11 @@ impl eframe::App for MechrevoGuiApp {
                                 GuiTab::General => {
                                     if !self.phase2_loaded_once {
                                         let _ = self.action_tx.send(IpcAction::FetchPhase2State);
+                                    }
+                                }
+                                GuiTab::DisplayColor => {
+                                    if !self.color_loaded_once {
+                                        let _ = self.action_tx.send(IpcAction::FetchColorState);
                                     }
                                 }
                                 GuiTab::SysInfo => {
@@ -521,6 +562,16 @@ impl eframe::App for MechrevoGuiApp {
                                     &self.switches,
                                     self.display_info.as_ref(),
                                     &mut self.display_prefs,
+                                    &self.action_tx,
+                                );
+                            }
+                            GuiTab::DisplayColor => {
+                                render_display_color_tab(
+                                    ui,
+                                    &mut self.color_settings,
+                                    self.active_icc.as_deref(),
+                                    &self.icc_profiles,
+                                    &mut self.selected_icc_idx,
                                     &self.action_tx,
                                 );
                             }

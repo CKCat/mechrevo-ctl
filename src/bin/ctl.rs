@@ -89,6 +89,13 @@ enum Commands {
     },
     /// Show detailed hardware inventory (CPU, GPU clocks, RAM, SSD SMART)
     Sysinfo,
+    /// Manage display color enhancement presets and WCS ICC monitor calibration (Windows Session 1)
+    Color {
+        /// Sub-action: status, preset, reset, icc
+        action: Option<String>,
+        /// Value (e.g. vivid/gaming/movie/reading, or ICC profile name/path/clear)
+        value: Option<String>,
+    },
 }
 
 fn send_ipc_command(req: &IpcRequest) -> Option<IpcResponse> {
@@ -917,6 +924,115 @@ fn cmd_sysinfo() -> Result<()> {
     Ok(())
 }
 
+fn cmd_color(action: Option<&str>, value: Option<&str>) -> Result<()> {
+    use mechrevo::backend::windows::color::{
+        ColorPreset, DisplayColorSettings, apply_display_color, apply_icc_profile,
+        clear_icc_profile, discover_icc_profiles, get_active_monitor_icc_profile,
+    };
+
+    let act = action.unwrap_or("status").trim().to_ascii_lowercase();
+    match act.as_str() {
+        "status" => {
+            let s = DisplayColorSettings::load_default();
+            let active_icc = get_active_monitor_icc_profile();
+            let profiles = discover_icc_profiles();
+            println!("==================================================");
+            println!("   MECHREVO Display Color & ICC Calibration");
+            println!("==================================================");
+            println!(
+                "[*] Color Enhancement: {} ({})",
+                if s.enabled { "ON" } else { "OFF" },
+                s.preset
+            );
+            println!(
+                "    Brightness: {:+} | Temp: {}K | Saturation: {}% | Gamma: {:.2}",
+                s.brightness, s.color_temp_k, s.saturation_percent, s.gamma
+            );
+            println!(
+                "    RGB Gains: R={}%, G={}%, B={}%",
+                s.red_percent, s.green_percent, s.blue_percent
+            );
+            println!(
+                "[*] Active Monitor ICC: {}",
+                active_icc.as_deref().unwrap_or("(System Default / None)")
+            );
+            println!("[*] Discovered ICC/ICM Profiles ({}):", profiles.len());
+            for p in profiles {
+                println!("    - {} ({} B) -> {}", p.name, p.size_bytes, p.path);
+            }
+            println!("==================================================");
+            Ok(())
+        }
+        "preset" => {
+            let preset_name = value.ok_or_else(|| {
+                MechrevoError::InvalidParameter(
+                    "Expected preset name: standard, vivid, gaming, movie, or reading".to_string(),
+                )
+            })?;
+            let preset: ColorPreset = preset_name.parse()?;
+            let mut s = DisplayColorSettings::load_default();
+            s.apply_preset(preset);
+            apply_display_color(&s)?;
+            s.save_default()?;
+            println!("[+] Applied color preset: {}", preset);
+            Ok(())
+        }
+        "reset" => {
+            let mut s = DisplayColorSettings::default();
+            s.apply_preset(ColorPreset::Standard);
+            apply_display_color(&s)?;
+            s.save_default()?;
+            println!("[+] Display color enhancement reset to neutral");
+            Ok(())
+        }
+        "icc" => {
+            let target = value.unwrap_or("list").trim();
+            if target.eq_ignore_ascii_case("list") {
+                let active_icc = get_active_monitor_icc_profile();
+                let profiles = discover_icc_profiles();
+                println!(
+                    "[*] Active Monitor ICC: {}",
+                    active_icc.as_deref().unwrap_or("(System Default / None)")
+                );
+                for p in profiles {
+                    println!("  - {} ({} B): {}", p.name, p.size_bytes, p.path);
+                }
+                return Ok(());
+            }
+            if target.eq_ignore_ascii_case("clear") {
+                let active = get_active_monitor_icc_profile().ok_or_else(|| {
+                    MechrevoError::InvalidParameter(
+                        "No active ICC profile currently associated with primary monitor".to_string(),
+                    )
+                })?;
+                clear_icc_profile(&active)?;
+                println!("[+] Disassociated monitor ICC profile: {}", active);
+                return Ok(());
+            }
+
+            let resolved_path = if std::path::Path::new(target).exists() {
+                std::path::PathBuf::from(target)
+            } else {
+                discover_icc_profiles()
+                    .into_iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(target))
+                    .map(|p| std::path::PathBuf::from(p.path))
+                    .ok_or_else(|| {
+                        MechrevoError::InvalidParameter(format!(
+                            "ICC profile '{target}' not found (run 'mechrevo-ctl color icc list' to inspect)"
+                        ))
+                    })?
+            };
+            let applied = apply_icc_profile(&resolved_path)?;
+            println!("[+] Applied monitor ICC calibration profile: {}", applied);
+            Ok(())
+        }
+        other => Err(MechrevoError::InvalidParameter(format!(
+            "Unknown color action '{other}': expected status, preset, reset, or icc"
+        ))),
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let ctx = SysfsContext::new();
@@ -937,6 +1053,7 @@ fn main() {
         Commands::Refresh { hz } => cmd_refresh(hz),
         Commands::Switch { name, state } => cmd_switch(name.as_deref(), state.as_deref()),
         Commands::Sysinfo => cmd_sysinfo(),
+        Commands::Color { action, value } => cmd_color(action.as_deref(), value.as_deref()),
     };
 
     if let Err(e) = result {

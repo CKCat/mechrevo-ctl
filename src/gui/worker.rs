@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
+use crate::backend::windows::color::{self, DisplayColorSettings, IccProfileEntry};
 use crate::backend::windows::devices;
 use crate::backend::windows::display::{self, DisplayRefreshInfo};
 use crate::backend::windows::sysinfo;
@@ -30,6 +31,10 @@ pub enum IpcAction {
     SetSwitch(HardwareSwitch, bool),
     SetRefreshRate(u32),
     FetchDetailedSysInfo,
+    FetchColorState,
+    ApplyDisplayColor(DisplayColorSettings),
+    ApplyIccProfile(String),
+    ClearIccProfile(String),
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +47,10 @@ pub enum IpcResult {
         display: Option<DisplayRefreshInfo>,
     },
     DetailedSysInfo(Box<SystemHardwareInfo>),
+    ColorState {
+        active_icc: Option<String>,
+        icc_profiles: Vec<IccProfileEntry>,
+    },
     ActionResponse { success: bool, message: String },
     Error(String),
 }
@@ -239,6 +248,13 @@ fn fetch_detailed_sysinfo() -> Result<SystemHardwareInfo, String> {
         }
     }
     sysinfo::collect_system_hardware_info().map_err(|e| e.to_string())
+}
+
+fn collect_color_state() -> IpcResult {
+    IpcResult::ColorState {
+        active_icc: color::get_active_monitor_icc_profile(),
+        icc_profiles: color::discover_icc_profiles(),
+    }
 }
 
 pub struct WorkerChannels {
@@ -512,6 +528,60 @@ pub fn spawn_worker(
                             }
                             Err(e) => {
                                 let _ = result_tx.send(IpcResult::Error(e));
+                            }
+                        }
+                        wake_ui();
+                    }
+                    IpcAction::FetchColorState => {
+                        let _ = result_tx.send(collect_color_state());
+                        wake_ui();
+                    }
+                    IpcAction::ApplyDisplayColor(settings) => {
+                        match color::apply_display_color(&settings) {
+                            Ok(()) => {
+                                let _ = settings.save_default();
+                                let msg = if settings.enabled {
+                                    format!("Display color applied: {}", settings.preset)
+                                } else {
+                                    "Display color enhancement disabled".to_string()
+                                };
+                                let _ = result_tx.send(IpcResult::ActionResponse {
+                                    success: true,
+                                    message: msg,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = result_tx.send(IpcResult::Error(e.to_string()));
+                            }
+                        }
+                        wake_ui();
+                    }
+                    IpcAction::ApplyIccProfile(path_str) => {
+                        match color::apply_icc_profile(std::path::Path::new(&path_str)) {
+                            Ok(name) => {
+                                let _ = result_tx.send(IpcResult::ActionResponse {
+                                    success: true,
+                                    message: format!("ICC profile applied: {name}"),
+                                });
+                                let _ = result_tx.send(collect_color_state());
+                            }
+                            Err(e) => {
+                                let _ = result_tx.send(IpcResult::Error(e.to_string()));
+                            }
+                        }
+                        wake_ui();
+                    }
+                    IpcAction::ClearIccProfile(name) => {
+                        match color::clear_icc_profile(&name) {
+                            Ok(()) => {
+                                let _ = result_tx.send(IpcResult::ActionResponse {
+                                    success: true,
+                                    message: format!("ICC profile removed: {name}"),
+                                });
+                                let _ = result_tx.send(collect_color_state());
+                            }
+                            Err(e) => {
+                                let _ = result_tx.send(IpcResult::Error(e.to_string()));
                             }
                         }
                         wake_ui();

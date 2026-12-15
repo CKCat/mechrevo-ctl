@@ -114,6 +114,26 @@ pub fn format_status_message(raw: &str, is_err: bool) -> (String, Option<String>
             other => other,
         };
         (format!("{name_zh}：{state_zh}"), None)
+    } else if let Some(preset_part) = raw.strip_prefix("Display color applied: ") {
+        (
+            format!("已应用屏幕色彩方案：{}", preset_part.trim()),
+            Some("硬件 Gamma LUT 与饱和度设置已保存".to_string()),
+        )
+    } else if raw.contains("Display color enhancement disabled") {
+        (
+            "已关闭屏幕色彩增强并还原默认色温伽马".to_string(),
+            None,
+        )
+    } else if let Some(icc_part) = raw.strip_prefix("ICC profile applied: ") {
+        (
+            format!("已挂载主屏 ICC 校色：{}", icc_part.trim()),
+            None,
+        )
+    } else if let Some(icc_part) = raw.strip_prefix("ICC profile removed: ") {
+        (
+            format!("已移除主屏 ICC 校色：{}", icc_part.trim()),
+            None,
+        )
     } else {
         (raw.to_string(), None)
     }
@@ -296,5 +316,12 @@ mod tests {
         let (title, detail) = format_status_message("Switch win-lock set to on", false);
         assert_eq!(title, "Win 键锁定：已开启");
         assert!(detail.is_none());
+
+        let (title, detail) = format_status_message("Display color applied: 游戏模式", false);
+        assert_eq!(title, "已应用屏幕色彩方案：游戏模式");
+        assert!(detail.is_some());
+
+        let (title, _) = format_status_message("ICC profile applied: TMA2031_B025AA6B68A9.icm", false);
+        assert_eq!(title, "已挂载主屏 ICC 校色：TMA2031_B025AA6B68A9.icm");
     }
 }

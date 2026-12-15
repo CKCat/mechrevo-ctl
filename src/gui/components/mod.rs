@@ -2,6 +2,7 @@
 
 pub mod battery;
 pub mod cooling;
+pub mod display_color;
 pub mod general;
 pub mod keyboard;
 pub mod profile_cards;

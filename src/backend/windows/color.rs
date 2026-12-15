@@ -292,9 +292,9 @@ pub fn build_gamma_ramp(settings: &DisplayColorSettings) -> [[u16; 256]; 3] {
     ];
 
     let mut ramp = [[0u16; 256]; 3];
-    for (ch, gain) in gains.iter().enumerate() {
+    for (lut, gain) in ramp.iter_mut().zip(gains.iter()) {
         let mut prev = 0u16;
-        for i in 0..256usize {
+        for (i, slot) in lut.iter_mut().enumerate() {
             let x = (i as f32) / 255.0;
             let gamma_ed = x.powf(inv_gamma);
             let mapped = (gamma_ed * (*gain) + bright_offset).clamp(0.0, 1.0);
@@ -302,7 +302,7 @@ pub fn build_gamma_ramp(settings: &DisplayColorSettings) -> [[u16; 256]; 3] {
             let clamped = (raw_u16 as u32).min(u32::from(u16::MAX)) as u16;
             // Enforce monotonic non-decreasing LUT to avoid GDI driver rejection.
             let val = clamped.max(prev);
-            ramp[ch][i] = val;
+            *slot = val;
             prev = val;
         }
     }
@@ -606,7 +606,7 @@ mod win_color {
                 &raw mut cb_bytes,
             )
         };
-        if ok1 == FALSE || cb_bytes < 2 || cb_bytes > 2048 {
+        if ok1 == FALSE || !(2..=2048).contains(&cb_bytes) {
             return None;
         }
         let word_len = usize::try_from(cb_bytes).ok()?.div_ceil(2);
