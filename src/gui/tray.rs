@@ -1,7 +1,11 @@
 //! System tray integration (`ksni` on Linux, `tray-icon` + `muda` on Windows).
 
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use eframe::egui;
+
+use super::worker::IpcAction;
 
 #[derive(Clone, Debug)]
 pub enum TrayCommand {
@@ -25,6 +29,9 @@ pub struct MechrevoTray {
     pub battery_th: Option<u32>,
     pub ac_online: bool,
     pub tray_tx: Sender<TrayCommand>,
+    pub action_tx: Sender<IpcAction>,
+    pub is_window_visible: Arc<AtomicBool>,
+    pub force_quit: Arc<AtomicBool>,
     pub ctx: egui::Context,
 }
 
@@ -125,6 +132,30 @@ pub fn map_tray_menu_id(id: &str, current_fan_boost: bool) -> Option<TrayCommand
     }
 }
 
+/// Applies a hardware selection `TrayCommand` onto `MechrevoTray` state immediately,
+/// returning `true` if `active_profile` changed (so callers can refresh the tray icon badge).
+pub fn apply_tray_menu_selection(state: &mut MechrevoTray, cmd: &TrayCommand) -> bool {
+    match cmd {
+        TrayCommand::SetProfile(profile) => {
+            let changed = state.active_profile != *profile;
+            state.active_profile = profile.clone();
+            changed
+        }
+        TrayCommand::SetFanBoost(enable) => {
+            state.fan_boost = *enable;
+            false
+        }
+        TrayCommand::SetBattery(threshold) => {
+            state.battery_th = Some(*threshold);
+            false
+        }
+        TrayCommand::ToggleWindow
+        | TrayCommand::ShowWindow
+        | TrayCommand::HideWindow
+        | TrayCommand::Quit => false,
+    }
+}
+
 /// Cross-platform system tray handle abstraction.
 pub struct TrayServiceHandle {
     #[cfg(target_os = "linux")]
@@ -192,11 +223,12 @@ impl TrayServiceHandle {
 #[cfg(windows)]
 mod win_tray {
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::{self, Sender};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::thread::{self, JoinHandle};
 
+    use eframe::egui;
     use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -204,12 +236,17 @@ mod win_tray {
         DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_APP, WM_QUIT,
     };
 
-    use super::{format_tray_tooltip, generate_tray_icon_rgba, map_tray_menu_id, MechrevoTray, TrayCommand};
+    use super::{
+        apply_tray_menu_selection, format_tray_tooltip, generate_tray_icon_rgba, map_tray_menu_id,
+        IpcAction, MechrevoTray, TrayCommand,
+    };
 
     const WM_APP_TRAY_CMD: u32 = WM_APP + 1;
 
     enum WinTrayMsg {
         Update(Box<dyn FnOnce(&mut MechrevoTray) + Send>),
+        MenuClicked(String),
+        ToggleWindow,
         Shutdown,
     }
 
@@ -248,10 +285,11 @@ mod win_tray {
             let (cmd_tx, cmd_rx) = mpsc::channel::<WinTrayMsg>();
             let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
 
+            let loop_tx = cmd_tx.clone();
             let handle = thread::Builder::new()
                 .name("mechrevo-win-tray".to_string())
                 .spawn(move || {
-                    run_tray_loop(initial, cmd_rx, ready_tx);
+                    run_tray_loop(initial, loop_tx, cmd_rx, ready_tx);
                 })
                 .map_err(|e| format!("Failed to spawn Windows tray thread: {e}"))?;
 
@@ -320,6 +358,7 @@ mod win_tray {
 
     fn run_tray_loop(
         mut state: MechrevoTray,
+        cmd_tx: Sender<WinTrayMsg>,
         cmd_rx: mpsc::Receiver<WinTrayMsg>,
         ready_tx: mpsc::Sender<Result<u32, String>>,
     ) {
@@ -424,6 +463,7 @@ mod win_tray {
             .with_icon(icon)
             .with_tooltip(format!("{title}\n{desc}"))
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .build()
         {
             Ok(t) => t,
@@ -433,11 +473,10 @@ mod win_tray {
             }
         };
 
-        let shared_tx = Arc::new(Mutex::new(state.tray_tx.clone()));
-        let fan_boost_flag = Arc::new(AtomicBool::new(state.fan_boost));
+        // SAFETY: `GetCurrentThreadId` returns the Win32 thread ID of the message loop thread.
+        let tid = unsafe { GetCurrentThreadId() };
 
-        let click_tx = shared_tx.clone();
-        let click_ctx = state.ctx.clone();
+        let click_tx = cmd_tx.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if matches!(
                 event,
@@ -446,66 +485,157 @@ mod win_tray {
                     button_state: MouseButtonState::Up,
                     ..
                 }
-            ) {
-                if let Ok(tx) = click_tx.lock() {
-                    let _ = tx.send(TrayCommand::ToggleWindow);
+            ) && click_tx.send(WinTrayMsg::ToggleWindow).is_ok()
+            {
+                // SAFETY: `tid` is the live tray message-loop thread ID.
+                unsafe {
+                    PostThreadMessageW(tid, WM_APP_TRAY_CMD, 0, 0);
                 }
-                click_ctx.request_repaint();
             }
         }));
 
-        let menu_tx = shared_tx;
-        let menu_ctx = state.ctx.clone();
-        let menu_boost = fan_boost_flag.clone();
+        let menu_tx = cmd_tx;
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-            if let Some(cmd) = map_tray_menu_id(event.id.as_ref(), menu_boost.load(Ordering::Relaxed)) {
-                if let Ok(tx) = menu_tx.lock() {
-                    let _ = tx.send(cmd);
+            if menu_tx
+                .send(WinTrayMsg::MenuClicked(event.id.as_ref().to_string()))
+                .is_ok()
+            {
+                // SAFETY: `tid` is the live tray message-loop thread ID.
+                unsafe {
+                    PostThreadMessageW(tid, WM_APP_TRAY_CMD, 0, 0);
                 }
-                menu_ctx.request_repaint();
             }
         })));
 
-        // SAFETY: `GetCurrentThreadId` returns the Win32 thread ID of the message loop thread.
-        let tid = unsafe { GetCurrentThreadId() };
         let _ = ready_tx.send(Ok(tid));
 
         // SAFETY: `MSG` is a POD Win32 struct filled by `GetMessageW`.
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         // SAFETY: Standard Win32 blocking message loop on the tray owner thread (0% idle CPU).
         while unsafe { GetMessageW(&raw mut msg, null_mut(), 0, 0) } > 0 {
-            if msg.message == WM_APP_TRAY_CMD {
-                let mut should_quit = false;
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    match cmd {
-                        WinTrayMsg::Update(f) => {
-                            let prev_profile = state.active_profile.clone();
-                            f(&mut state);
-                            fan_boost_flag.store(state.fan_boost, Ordering::Relaxed);
-                            sync_tray_ui(
-                                &tray_icon,
-                                &items,
-                                &state,
-                                prev_profile != state.active_profile,
-                            );
-                        }
-                        WinTrayMsg::Shutdown => {
-                            should_quit = true;
-                        }
-                    }
-                }
-                if should_quit {
-                    break;
-                }
+            if msg.message == WM_APP_TRAY_CMD
+                && drain_tray_cmds(&tray_icon, &items, &mut state, &cmd_rx)
+            {
+                break;
             }
             // SAFETY: Translating and dispatching messages belonging to this thread's hidden tray/menu windows.
             unsafe {
                 TranslateMessage(&raw const msg);
                 DispatchMessageW(&raw const msg);
             }
+            // Drain again immediately after `DispatchMessageW` (which may have just exited a modal `TrackPopupMenu`).
+            if drain_tray_cmds(&tray_icon, &items, &mut state, &cmd_rx) {
+                break;
+            }
         }
 
         drop(tray_icon);
+    }
+
+    /// Processes all queued tray updates and menu clicks, returning `true` on shutdown.
+    fn drain_tray_cmds(
+        tray_icon: &TrayIcon,
+        items: &WinMenuItems,
+        state: &mut MechrevoTray,
+        cmd_rx: &mpsc::Receiver<WinTrayMsg>,
+    ) -> bool {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                WinTrayMsg::Update(f) => {
+                    let prev_profile = state.active_profile.clone();
+                    f(state);
+                    sync_tray_ui(
+                        tray_icon,
+                        items,
+                        state,
+                        prev_profile != state.active_profile,
+                    );
+                }
+                WinTrayMsg::MenuClicked(id) => {
+                    if let Some(tray_cmd) = map_tray_menu_id(&id, state.fan_boost) {
+                        handle_tray_command(tray_icon, items, state, tray_cmd);
+                    } else {
+                        // Re-sync in case a stray menu item toggled its visual checkmark.
+                        items.sync(state);
+                    }
+                }
+                WinTrayMsg::ToggleWindow => {
+                    handle_tray_command(tray_icon, items, state, TrayCommand::ToggleWindow);
+                }
+                WinTrayMsg::Shutdown => {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn set_viewport_visibility(state: &MechrevoTray, visible: bool) {
+        state.is_window_visible.store(visible, Ordering::Relaxed);
+        if visible {
+            state
+                .ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            state
+                .ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else {
+            state
+                .ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        state.ctx.request_repaint();
+    }
+
+    fn handle_tray_command(
+        tray_icon: &TrayIcon,
+        items: &WinMenuItems,
+        state: &mut MechrevoTray,
+        cmd: TrayCommand,
+    ) {
+        match cmd {
+            TrayCommand::SetProfile(ref profile) => {
+                let profile_changed = apply_tray_menu_selection(state, &cmd);
+                sync_tray_ui(tray_icon, items, state, profile_changed);
+                let _ = state.action_tx.send(IpcAction::SetProfile(profile.clone()));
+                state.ctx.request_repaint();
+            }
+            TrayCommand::SetFanBoost(enable) => {
+                apply_tray_menu_selection(state, &cmd);
+                sync_tray_ui(tray_icon, items, state, false);
+                let _ = state.action_tx.send(IpcAction::SetFanBoost(enable));
+                state.ctx.request_repaint();
+            }
+            TrayCommand::SetBattery(threshold) => {
+                apply_tray_menu_selection(state, &cmd);
+                sync_tray_ui(tray_icon, items, state, false);
+                let _ = state.action_tx.send(IpcAction::SetBattery(threshold));
+                state.ctx.request_repaint();
+            }
+            TrayCommand::ToggleWindow => {
+                let next = !state.is_window_visible.load(Ordering::Relaxed);
+                set_viewport_visibility(state, next);
+                let _ = state.tray_tx.send(TrayCommand::ToggleWindow);
+            }
+            TrayCommand::ShowWindow => {
+                set_viewport_visibility(state, true);
+                let _ = state.tray_tx.send(TrayCommand::ShowWindow);
+            }
+            TrayCommand::HideWindow => {
+                set_viewport_visibility(state, false);
+                let _ = state.tray_tx.send(TrayCommand::HideWindow);
+            }
+            TrayCommand::Quit => {
+                state.force_quit.store(true, Ordering::Relaxed);
+                let _ = state.tray_tx.send(TrayCommand::Quit);
+                state
+                    .ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                state.ctx.request_repaint();
+            }
+        }
     }
 }
 
@@ -781,6 +911,45 @@ mod tests {
             Some(TrayCommand::Quit)
         ));
         assert!(map_tray_menu_id("unknown", false).is_none());
+    }
+
+    #[test]
+    fn test_apply_tray_menu_selection_keeps_exclusive_state() {
+        let (tray_tx, _) = std::sync::mpsc::channel();
+        let (action_tx, _) = std::sync::mpsc::channel();
+        let mut tray = MechrevoTray {
+            active_profile: "balanced".to_string(),
+            fan_boost: false,
+            cpu_temp: None,
+            gpu_temp: None,
+            gpu_d3cold: false,
+            battery_th: Some(80),
+            ac_online: true,
+            tray_tx,
+            action_tx,
+            is_window_visible: Arc::new(AtomicBool::new(true)),
+            force_quit: Arc::new(AtomicBool::new(false)),
+            ctx: egui::Context::default(),
+        };
+
+        assert!(apply_tray_menu_selection(
+            &mut tray,
+            &TrayCommand::SetProfile("turbo".to_string())
+        ));
+        assert_eq!(tray.active_profile, "turbo");
+
+        // Re-clicking active profile keeps it selected instead of toggling off.
+        assert!(!apply_tray_menu_selection(
+            &mut tray,
+            &TrayCommand::SetProfile("turbo".to_string())
+        ));
+        assert_eq!(tray.active_profile, "turbo");
+
+        apply_tray_menu_selection(&mut tray, &TrayCommand::SetFanBoost(true));
+        assert!(tray.fan_boost);
+
+        apply_tray_menu_selection(&mut tray, &TrayCommand::SetBattery(60));
+        assert_eq!(tray.battery_th, Some(60));
     }
 }
 

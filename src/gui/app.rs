@@ -56,6 +56,7 @@ pub struct MechrevoGuiApp {
     last_ac_online: Option<bool>,
     tray_handle: Arc<Mutex<Option<TrayServiceHandle>>>,
     tray_rx: Receiver<TrayCommand>,
+    force_quit: Arc<AtomicBool>,
     pub window_visible: bool,
     minimize_to_tray: bool,
     autostart: bool,
@@ -73,7 +74,17 @@ impl MechrevoGuiApp {
         theme::configure_visuals(&cc.egui_ctx);
 
         let (tray_tx, tray_rx) = channel::<TrayCommand>();
+        let shared_tray = Arc::new(Mutex::new(None));
 
+        // Spawn non-blocking background IPC worker first so Windows tray events can dispatch directly.
+        let WorkerChannels {
+            action_tx,
+            result_rx,
+            is_window_visible,
+            auto_refresh_active,
+        } = spawn_worker(cc.egui_ctx.clone(), shared_tray.clone());
+
+        let force_quit = Arc::new(AtomicBool::new(false));
         let tray = MechrevoTray {
             active_profile: "balanced".to_string(),
             fan_boost: false,
@@ -83,26 +94,20 @@ impl MechrevoGuiApp {
             battery_th: Some(80),
             ac_online: true,
             tray_tx,
+            action_tx: action_tx.clone(),
+            is_window_visible: is_window_visible.clone(),
+            force_quit: force_quit.clone(),
             ctx: cc.egui_ctx.clone(),
         };
 
-        let tray_handle_opt = match TrayServiceHandle::spawn(tray) {
-            Ok(handle) => Some(handle),
-            Err(e) => {
-                tracing::warn!("启动系统托盘服务失败 (非致命警告): {}", e);
-                None
+        if let Ok(mut guard) = shared_tray.lock() {
+            match TrayServiceHandle::spawn(tray) {
+                Ok(handle) => *guard = Some(handle),
+                Err(e) => {
+                    tracing::warn!("启动系统托盘服务失败 (非致命警告): {}", e);
+                }
             }
-        };
-
-        let shared_tray = Arc::new(Mutex::new(tray_handle_opt));
-
-        // Spawn non-blocking background IPC worker with context and shared tray
-        let WorkerChannels {
-            action_tx,
-            result_rx,
-            is_window_visible,
-            auto_refresh_active,
-        } = spawn_worker(cc.egui_ctx.clone(), shared_tray.clone());
+        }
 
         let display_prefs = DisplayPrefs::load_default();
         if display_prefs.auto_refresh_dc {
@@ -132,6 +137,7 @@ impl MechrevoGuiApp {
             last_ac_online: None,
             tray_handle: shared_tray,
             tray_rx,
+            force_quit,
             window_visible: true,
             minimize_to_tray: true,
             autostart: is_autostart_enabled(),
@@ -162,18 +168,42 @@ impl MechrevoGuiApp {
 
 impl eframe::App for MechrevoGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keep window_visible aligned with atomic updates initiated by the Windows tray thread.
+        self.window_visible = self.is_window_visible.load(Ordering::Relaxed);
+
         // Process incoming commands from system tray
         while let Ok(cmd) = self.tray_rx.try_recv() {
             match cmd {
                 TrayCommand::ToggleWindow => {
-                    let next = !self.window_visible;
-                    self.set_window_visibility(ctx, next);
+                    #[cfg(windows)]
+                    {
+                        self.window_visible = self.is_window_visible.load(Ordering::Relaxed);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let next = !self.window_visible;
+                        self.set_window_visibility(ctx, next);
+                    }
                 }
                 TrayCommand::ShowWindow => {
-                    self.set_window_visibility(ctx, true);
+                    #[cfg(windows)]
+                    {
+                        self.window_visible = self.is_window_visible.load(Ordering::Relaxed);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        self.set_window_visibility(ctx, true);
+                    }
                 }
                 TrayCommand::HideWindow => {
-                    self.set_window_visibility(ctx, false);
+                    #[cfg(windows)]
+                    {
+                        self.window_visible = self.is_window_visible.load(Ordering::Relaxed);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        self.set_window_visibility(ctx, false);
+                    }
                 }
                 TrayCommand::SetProfile(profile) => {
                     let _ = self.action_tx.send(IpcAction::SetProfile(profile));
@@ -185,15 +215,16 @@ impl eframe::App for MechrevoGuiApp {
                     let _ = self.action_tx.send(IpcAction::SetBattery(threshold));
                 }
                 TrayCommand::Quit => {
+                    self.force_quit.store(true, Ordering::Relaxed);
                     self.shutdown_tray();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
 
-        // Intercept window close request to minimize to tray if enabled
+        // Intercept window close request to minimize to tray unless force-quit was requested from tray/shortcut.
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.minimize_to_tray && self.has_tray() {
+            if !self.force_quit.load(Ordering::Relaxed) && self.minimize_to_tray && self.has_tray() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.set_window_visibility(ctx, false);
             } else {
@@ -203,6 +234,7 @@ impl eframe::App for MechrevoGuiApp {
 
         // Global Ctrl+Q shortcut to cleanly exit application
         if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Q)) {
+            self.force_quit.store(true, Ordering::Relaxed);
             self.shutdown_tray();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
