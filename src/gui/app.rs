@@ -24,6 +24,7 @@ use super::components::telemetry::{classify_cpu_temp, classify_gpu_temp, render_
 use super::components::{render_secondary_button, render_section_surface};
 use super::fonts::setup_custom_fonts;
 use super::icons;
+use super::single_instance::SingleInstanceGuard;
 use super::theme;
 use super::tray::{MechrevoTray, TrayCommand, TrayServiceHandle};
 use super::worker::{spawn_worker, IpcAction, IpcResult, WorkerChannels};
@@ -79,13 +80,18 @@ pub struct MechrevoGuiApp {
     #[cfg_attr(not(windows), allow(dead_code))]
     main_hwnd: Arc<AtomicIsize>,
     brand_logo: Option<egui::TextureHandle>,
+    single_instance: Option<SingleInstanceGuard>,
     pub window_visible: bool,
     minimize_to_tray: bool,
     autostart: bool,
 }
 
 impl MechrevoGuiApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_minimized: bool,
+        mut single_instance: Option<SingleInstanceGuard>,
+    ) -> Self {
         // Install egui_extras image and SVG loaders
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
@@ -129,7 +135,7 @@ impl MechrevoGuiApp {
             gpu_d3cold: false,
             battery_th: Some(80),
             ac_online: true,
-            tray_tx,
+            tray_tx: tray_tx.clone(),
             action_tx: action_tx.clone(),
             is_window_visible: is_window_visible.clone(),
             force_quit: force_quit.clone(),
@@ -144,6 +150,32 @@ impl MechrevoGuiApp {
                     tracing::warn!("启动系统托盘服务失败 (非致命警告): {}", e);
                 }
             }
+        }
+
+        if let Some(ref mut guard) = single_instance {
+            let tray_for_activate = shared_tray.clone();
+            let visible_for_activate = is_window_visible.clone();
+            let hwnd_for_activate = main_hwnd.clone();
+            let tray_tx_for_activate = tray_tx.clone();
+            let ctx_for_activate = cc.egui_ctx.clone();
+            guard.start_activation_listener(Box::new(move || {
+                if let Ok(tray_guard) = tray_for_activate.lock() {
+                    if let Some(ref handle) = *tray_guard {
+                        handle.request_show_window();
+                        return;
+                    }
+                }
+                visible_for_activate.store(true, Ordering::Relaxed);
+                #[cfg(windows)]
+                super::tray::bring_hwnd_to_front(hwnd_for_activate.load(Ordering::Relaxed));
+                #[cfg(not(windows))]
+                let _ = &hwnd_for_activate;
+                ctx_for_activate.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx_for_activate.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx_for_activate.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx_for_activate.request_repaint();
+                let _ = tray_tx_for_activate.send(TrayCommand::ShowWindow);
+            }));
         }
 
         let display_prefs = DisplayPrefs::load_default();
@@ -198,6 +230,7 @@ impl MechrevoGuiApp {
             force_quit,
             main_hwnd,
             brand_logo,
+            single_instance,
             window_visible: !start_minimized,
             minimize_to_tray: true,
             autostart: is_autostart_enabled(),
@@ -467,6 +500,7 @@ fn page_header_meta(tab: GuiTab) -> (&'static str, &'static str) {
 
 impl eframe::App for MechrevoGuiApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.single_instance.take();
         self.shutdown_tray();
     }
 

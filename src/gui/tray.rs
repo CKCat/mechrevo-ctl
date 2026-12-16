@@ -272,6 +272,14 @@ impl TrayServiceHandle {
 
     #[cfg(all(not(target_os = "linux"), not(windows)))]
     pub fn shutdown(self) {}
+
+    #[cfg(windows)]
+    pub fn request_show_window(&self) {
+        self.inner.request_show_window();
+    }
+
+    #[cfg(not(windows))]
+    pub fn request_show_window(&self) {}
 }
 
 #[cfg(windows)]
@@ -417,6 +425,7 @@ mod win_tray {
         Update(Box<dyn FnOnce(&mut MechrevoTray) + Send>),
         MenuClicked(String),
         ToggleWindow,
+        ShowWindow,
         Shutdown,
     }
 
@@ -494,6 +503,15 @@ mod win_tray {
             }
             if let Some(handle) = self.join_handle.take() {
                 let _ = handle.join();
+            }
+        }
+
+        pub fn request_show_window(&self) {
+            if self.cmd_tx.send(WinTrayMsg::ShowWindow).is_ok() {
+                // SAFETY: `self.thread_id` is a live Win32 thread running a message loop.
+                unsafe {
+                    PostThreadMessageW(self.thread_id, WM_APP_TRAY_CMD, 0, 0);
+                }
             }
         }
     }
@@ -744,6 +762,11 @@ mod win_tray {
                 }
                 WinTrayMsg::ToggleWindow => {
                     if handle_tray_command(tray_icon, items, state, TrayCommand::ToggleWindow) {
+                        return true;
+                    }
+                }
+                WinTrayMsg::ShowWindow => {
+                    if handle_tray_command(tray_icon, items, state, TrayCommand::ShowWindow) {
                         return true;
                     }
                 }

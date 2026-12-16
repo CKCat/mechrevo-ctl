@@ -6,6 +6,7 @@ pub mod autostart;
 pub mod components;
 pub mod fonts;
 pub mod icons;
+pub mod single_instance;
 pub mod theme;
 pub mod tray;
 pub mod worker;
@@ -21,6 +22,21 @@ pub const MAIN_WINDOW_TITLE: &str = "机械革命控制中心 - MECHREVO Control
 pub fn run() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let start_minimized = args.iter().any(|a| a == "--minimized" || a == "--tray");
+
+    let single_instance = match single_instance::SingleInstanceGuard::acquire_default() {
+        Ok(single_instance::AcquireOutcome::Acquired(guard)) => Some(guard),
+        Ok(single_instance::AcquireOutcome::AlreadyRunning) => {
+            tracing::info!("MECHREVO Control Center is already running; exiting duplicate instance.");
+            if single_instance::should_activate_existing_instance(start_minimized) {
+                let _ = single_instance::notify_existing_instance_default(MAIN_WINDOW_TITLE);
+            }
+            return Ok(());
+        }
+        Err(e) => {
+            tracing::warn!("Failed to initialize single-instance lock (continuing): {e}");
+            None
+        }
+    };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(Vec2::new(980.0, 680.0))
@@ -44,7 +60,7 @@ pub fn run() -> eframe::Result<()> {
     eframe::run_native(
         "mechrevo-gui",
         native_options,
-        Box::new(move |cc| Box::new(MechrevoGuiApp::new(cc, start_minimized))),
+        Box::new(move |cc| Box::new(MechrevoGuiApp::new(cc, start_minimized, single_instance))),
     )
 }
 
