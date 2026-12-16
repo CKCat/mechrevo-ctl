@@ -85,12 +85,70 @@ pub struct SystemInfoReport {
     pub ac_online: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedEcSwitches {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_lock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fn_lock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_charger: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ac_recovery: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touchpad: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<bool>,
+}
+
+impl PersistedEcSwitches {
+    pub const fn is_empty(&self) -> bool {
+        self.win_lock.is_none()
+            && self.fn_lock.is_none()
+            && self.usb_charger.is_none()
+            && self.ac_recovery.is_none()
+            && self.touchpad.is_none()
+            && self.camera.is_none()
+    }
+
+    pub fn set(&mut self, switch: HardwareSwitch, enable: bool) {
+        match switch {
+            HardwareSwitch::WinLock => self.win_lock = Some(enable),
+            HardwareSwitch::FnLock => self.fn_lock = Some(enable),
+            HardwareSwitch::UsbCharger => self.usb_charger = Some(enable),
+            HardwareSwitch::AcRecovery => self.ac_recovery = Some(enable),
+            HardwareSwitch::Touchpad => self.touchpad = Some(enable),
+            HardwareSwitch::Camera => self.camera = Some(enable),
+            HardwareSwitch::NumLock | HardwareSwitch::Wifi | HardwareSwitch::Bluetooth => {}
+        }
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (HardwareSwitch, bool)> {
+        [
+            self.win_lock.map(|v| (HardwareSwitch::WinLock, v)),
+            self.fn_lock.map(|v| (HardwareSwitch::FnLock, v)),
+            self.usb_charger.map(|v| (HardwareSwitch::UsbCharger, v)),
+            self.ac_recovery.map(|v| (HardwareSwitch::AcRecovery, v)),
+            self.touchpad.map(|v| (HardwareSwitch::Touchpad, v)),
+            self.camera.map(|v| (HardwareSwitch::Camera, v)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonState {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge_threshold: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_brightness: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_boost: Option<bool>,
+    #[serde(default, skip_serializing_if = "PersistedEcSwitches::is_empty")]
+    pub switches: PersistedEcSwitches,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -110,6 +168,9 @@ pub struct MechrevoDaemon {
     pub manual_profile_override: Option<String>,
     pub last_active_profile: String,
     pub persisted_charge_threshold: Option<u32>,
+    pub persisted_keyboard_brightness: Option<u32>,
+    pub persisted_fan_boost: Option<bool>,
+    pub persisted_switches: PersistedEcSwitches,
 }
 
 impl MechrevoDaemon {
@@ -137,6 +198,9 @@ impl MechrevoDaemon {
             manual_profile_override: None,
             last_active_profile: "balanced".to_string(),
             persisted_charge_threshold: None,
+            persisted_keyboard_brightness: None,
+            persisted_fan_boost: None,
+            persisted_switches: PersistedEcSwitches::default(),
         };
 
         // Automatically restore persisted state on startup (fixes volatile EC reset on cold boot)
@@ -152,7 +216,7 @@ impl MechrevoDaemon {
         self.state_file_path = path;
     }
 
-    /// Restores persisted charge threshold and manual profile lock from disk.
+    /// Restores persisted charge threshold, profile lock, keyboard backlight, fan boost, and EC switches from disk.
     pub fn load_and_restore_state(&mut self) {
         if let Some(ref target) = self.state_file_path {
             if target.exists() {
@@ -173,8 +237,38 @@ impl MechrevoDaemon {
                             self.manual_profile_override = Some(profile.clone());
                             self.last_active_profile = profile.clone();
                         }
+                        self.persisted_keyboard_brightness = state.keyboard_brightness;
+                        self.persisted_fan_boost = state.fan_boost;
+                        self.persisted_switches = state.switches;
+                        self.apply_persisted_extras(self.is_ac_online());
                     }
                 }
+            }
+        }
+    }
+
+    /// Re-applies persisted keyboard brightness, EC switches, and fan boost safely.
+    fn apply_persisted_extras(&self, ac_online: bool) {
+        if let Some(br) = self.persisted_keyboard_brightness {
+            tracing::info!("Restoring persisted keyboard brightness: {}%", br);
+            if let Err(e) = self.backend.set_keyboard_brightness(br) {
+                tracing::warn!("Failed to restore keyboard brightness {}%: {}", br, e);
+            }
+        }
+        for (sw, val) in self.persisted_switches.entries() {
+            tracing::info!("Restoring persisted switch {}: {}", sw, val);
+            if let Err(e) = self.backend.set_switch(sw, val) {
+                tracing::warn!("Failed to restore switch {} to {}: {}", sw, val, e);
+            }
+        }
+        if let Some(enable) = self.persisted_fan_boost {
+            if !enable || ac_online {
+                tracing::info!("Restoring persisted fan boost: {}", enable);
+                if let Err(e) = self.backend.set_fan_boost(enable) {
+                    tracing::warn!("Failed to restore fan boost {}: {}", enable, e);
+                }
+            } else {
+                tracing::info!("Skipping persisted fan boost=true while running on battery");
             }
         }
     }
@@ -191,6 +285,9 @@ impl MechrevoDaemon {
             let state = DaemonState {
                 charge_threshold: current_threshold,
                 manual_profile: self.manual_profile_override.clone(),
+                keyboard_brightness: self.persisted_keyboard_brightness,
+                fan_boost: self.persisted_fan_boost,
+                switches: self.persisted_switches.clone(),
             };
             if let Ok(json) = serde_json::to_string_pretty(&state) {
                 let _ = std::fs::write(target, json);
@@ -298,11 +395,15 @@ impl MechrevoDaemon {
             }
             Ok(IpcRequest::Keyboard { brightness }) => {
                 match self.backend.set_keyboard_brightness(brightness) {
-                    Ok(()) => IpcResponse {
-                        success: true,
-                        message: Some(format!("Keyboard brightness set to {}%", brightness)),
-                        error: None,
-                    },
+                    Ok(()) => {
+                        self.persisted_keyboard_brightness = Some(brightness);
+                        self.save_state();
+                        IpcResponse {
+                            success: true,
+                            message: Some(format!("Keyboard brightness set to {}%", brightness)),
+                            error: None,
+                        }
+                    }
                     Err(e) => IpcResponse {
                         success: false,
                         message: None,
@@ -313,6 +414,8 @@ impl MechrevoDaemon {
             Ok(IpcRequest::FanBoost { enable }) => {
                 match self.backend.set_fan_boost(enable) {
                     Ok(()) => {
+                        self.persisted_fan_boost = Some(enable);
+                        self.save_state();
                         let state_str = if enable {
                             "enabled (maximum cooling)"
                         } else {
@@ -353,6 +456,7 @@ impl MechrevoDaemon {
                         } else {
                             String::new()
                         };
+                        self.apply_persisted_extras(ac_online);
                         self.save_state();
                         IpcResponse {
                             success: true,
@@ -452,6 +556,10 @@ impl MechrevoDaemon {
                 } else {
                     match self.backend.set_switch(switch, enable) {
                         Ok(()) => {
+                            if switch.is_ec_persisted() {
+                                self.persisted_switches.set(switch, enable);
+                                self.save_state();
+                            }
                             let state = if enable { "on" } else { "off" };
                             IpcResponse {
                                 success: true,
@@ -950,6 +1058,221 @@ mod tests {
         .unwrap();
         assert!(!numlock_res.success);
         assert!(numlock_res.error.unwrap_or_default().contains("user desktop session"));
+    }
+
+    struct MockHardwareBackend {
+        state: std::sync::Arc<std::sync::Mutex<MockHwState>>,
+    }
+
+    #[derive(Debug)]
+    struct MockHwState {
+        ac_online: bool,
+        profile: String,
+        charge_threshold: Option<u32>,
+        keyboard_brightness: u32,
+        fan_boost: bool,
+        switches: crate::backend::HardwareSwitchesState,
+    }
+
+    impl Default for MockHwState {
+        fn default() -> Self {
+            Self {
+                ac_online: true,
+                profile: "balanced".to_string(),
+                charge_threshold: Some(100),
+                keyboard_brightness: 0,
+                fan_boost: false,
+                switches: crate::backend::HardwareSwitchesState::default(),
+            }
+        }
+    }
+
+    impl HardwareBackend for MockHardwareBackend {
+        fn apply_profile(&self, mode: &str) -> crate::error::Result<crate::core::platform::ProfileApplyResult> {
+            let prof = crate::config::get_profile_by_name(mode)?;
+            self.state.lock().unwrap().profile = prof.name.clone();
+            Ok(crate::core::platform::ProfileApplyResult {
+                is_success: true,
+                applied_profile: prof,
+                message: format!("Applied {mode}"),
+            })
+        }
+
+        fn set_charge_threshold(&self, threshold: u32) -> crate::error::Result<()> {
+            self.state.lock().unwrap().charge_threshold = Some(threshold);
+            Ok(())
+        }
+
+        fn get_battery_threshold(&self) -> Option<u32> {
+            self.state.lock().unwrap().charge_threshold
+        }
+
+        fn set_keyboard_brightness(&self, brightness_percent: u32) -> crate::error::Result<()> {
+            self.state.lock().unwrap().keyboard_brightness = brightness_percent;
+            Ok(())
+        }
+
+        fn set_fan_boost(&self, enable: bool) -> crate::error::Result<()> {
+            self.state.lock().unwrap().fan_boost = enable;
+            Ok(())
+        }
+
+        fn is_ac_online(&self) -> bool {
+            self.state.lock().unwrap().ac_online
+        }
+
+        fn get_system_status_summary(&self, active_profile: &str) -> String {
+            format!("Mock summary ({active_profile})")
+        }
+
+        fn get_system_status_info(&self, active_profile: &str) -> SystemInfoReport {
+            let st = self.state.lock().unwrap();
+            SystemInfoReport {
+                chassis: "MockChassis".to_string(),
+                active_profile: active_profile.to_string(),
+                acpi_profile: Some(active_profile.to_string()),
+                cpu_pl1_w: None,
+                cpu_pl2_w: None,
+                cpu_temp_c: None,
+                cpu_epp: None,
+                gpu_name: None,
+                gpu_power_w: None,
+                gpu_temp_c: None,
+                gpu_d3cold: false,
+                gpu_dynamic_boost: None,
+                battery_percent: Some(90),
+                battery_status: Some("Charging".to_string()),
+                battery_threshold: st.charge_threshold,
+                keyboard_brightness: Some(st.keyboard_brightness),
+                fan_boost: Some(st.fan_boost),
+                fan1_rpm: None,
+                fan2_rpm: None,
+                ac_online: st.ac_online,
+            }
+        }
+
+        fn get_switches(&self) -> crate::backend::HardwareSwitchesState {
+            self.state.lock().unwrap().switches.clone()
+        }
+
+        fn set_switch(&self, switch: HardwareSwitch, enable: bool) -> crate::error::Result<()> {
+            let mut st = self.state.lock().unwrap();
+            match switch {
+                HardwareSwitch::WinLock => st.switches.win_lock = Some(enable),
+                HardwareSwitch::FnLock => st.switches.fn_lock = Some(enable),
+                HardwareSwitch::NumLock => st.switches.num_lock = Some(enable),
+                HardwareSwitch::UsbCharger => st.switches.usb_charger = Some(enable),
+                HardwareSwitch::AcRecovery => st.switches.ac_recovery = Some(enable),
+                HardwareSwitch::Touchpad => st.switches.touchpad = Some(enable),
+                HardwareSwitch::Camera => st.switches.camera = Some(enable),
+                HardwareSwitch::Wifi => st.switches.wifi = Some(enable),
+                HardwareSwitch::Bluetooth => st.switches.bluetooth = Some(enable),
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_daemon_state_backward_compat_deserialization() {
+        let legacy = r#"{"charge_threshold":80,"manual_profile":"turbo"}"#;
+        let state: DaemonState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(state.charge_threshold, Some(80));
+        assert_eq!(state.manual_profile.as_deref(), Some("turbo"));
+        assert_eq!(state.keyboard_brightness, None);
+        assert_eq!(state.fan_boost, None);
+        assert!(state.switches.is_empty());
+    }
+
+    #[test]
+    fn test_daemon_persists_and_restores_keyboard_fan_boost_and_ec_switches_on_cold_boot_and_resume() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+
+        // 1. Live session: configure keyboard, fan_boost, EC switches, and a non-EC switch (Wifi).
+        let hw1 = std::sync::Arc::new(std::sync::Mutex::new(MockHwState::default()));
+        let mut daemon1 = MechrevoDaemon::with_backend(
+            Box::new(MockHardwareBackend { state: hw1.clone() }),
+            "test-pipe",
+            Some(state_path.clone()),
+        );
+
+        let r1: IpcResponse =
+            serde_json::from_str(&daemon1.handle_ipc_request(r#"{"action":"profile","mode":"turbo"}"#)).unwrap();
+        assert!(r1.success);
+        let r2: IpcResponse =
+            serde_json::from_str(&daemon1.handle_ipc_request(r#"{"action":"battery","threshold":80}"#)).unwrap();
+        assert!(r2.success);
+        let r3: IpcResponse =
+            serde_json::from_str(&daemon1.handle_ipc_request(r#"{"action":"keyboard","brightness":75}"#)).unwrap();
+        assert!(r3.success);
+        let r4: IpcResponse =
+            serde_json::from_str(&daemon1.handle_ipc_request(r#"{"action":"fan_boost","enable":true}"#)).unwrap();
+        assert!(r4.success);
+        let r5: IpcResponse = serde_json::from_str(
+            &daemon1.handle_ipc_request(r#"{"action":"set_switch","switch":"win_lock","enable":true}"#),
+        )
+        .unwrap();
+        assert!(r5.success);
+        let r6: IpcResponse = serde_json::from_str(
+            &daemon1.handle_ipc_request(r#"{"action":"set_switch","switch":"touchpad","enable":false}"#),
+        )
+        .unwrap();
+        assert!(r6.success);
+        // Non-EC OS switch (wifi) must not be persisted into state.json.
+        let r7: IpcResponse = serde_json::from_str(
+            &daemon1.handle_ipc_request(r#"{"action":"set_switch","switch":"wifi","enable":false}"#),
+        )
+        .unwrap();
+        assert!(r7.success);
+
+        let raw_json = std::fs::read_to_string(&state_path).unwrap();
+        let saved: DaemonState = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(saved.charge_threshold, Some(80));
+        assert_eq!(saved.manual_profile.as_deref(), Some("turbo"));
+        assert_eq!(saved.keyboard_brightness, Some(75));
+        assert_eq!(saved.fan_boost, Some(true));
+        assert_eq!(saved.switches.win_lock, Some(true));
+        assert_eq!(saved.switches.touchpad, Some(false));
+        assert!(!raw_json.contains("wifi"));
+
+        // 2. Simulate cold boot on AC: hardware state resets to defaults, new daemon loads state.json.
+        let hw2 = std::sync::Arc::new(std::sync::Mutex::new(MockHwState::default()));
+        let mut daemon2 = MechrevoDaemon::with_backend(
+            Box::new(MockHardwareBackend { state: hw2.clone() }),
+            "test-pipe",
+            Some(state_path.clone()),
+        );
+        {
+            let st = hw2.lock().unwrap();
+            assert_eq!(st.charge_threshold, Some(80));
+            assert_eq!(st.keyboard_brightness, 75);
+            assert!(st.fan_boost);
+            assert_eq!(st.switches.win_lock, Some(true));
+            assert_eq!(st.switches.touchpad, Some(false));
+            assert_eq!(st.switches.wifi, None);
+        }
+
+        // 3. Simulate sleep/resume EC volatile wipe + unplugged AC (battery mode):
+        //    reload_profile must restore keyboard & EC switches, but suppress fan_boost=true on battery.
+        {
+            let mut st = hw2.lock().unwrap();
+            st.ac_online = false;
+            st.keyboard_brightness = 0;
+            st.fan_boost = false;
+            st.switches.win_lock = Some(false);
+            st.switches.touchpad = Some(true);
+        }
+        let reload: IpcResponse =
+            serde_json::from_str(&daemon2.handle_ipc_request(r#"{"action":"reload_profile"}"#)).unwrap();
+        assert!(reload.success);
+        {
+            let st = hw2.lock().unwrap();
+            assert_eq!(st.profile, "office");
+            assert_eq!(st.keyboard_brightness, 75);
+            assert!(!st.fan_boost, "fan_boost=true must be suppressed on battery");
+            assert_eq!(st.switches.win_lock, Some(true));
+            assert_eq!(st.switches.touchpad, Some(false));
+        }
     }
 }
 

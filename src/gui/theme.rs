@@ -66,9 +66,28 @@ pub struct ThemePalette {
     pub spectrum_border: Color32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiThemePrefs {
+    #[serde(default)]
     pub theme: ThemePreference,
+    #[serde(default = "default_true")]
+    pub auto_refresh: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+}
+
+impl Default for UiThemePrefs {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::System,
+            auto_refresh: true,
+            minimize_to_tray: true,
+        }
+    }
 }
 
 impl UiThemePrefs {
@@ -459,12 +478,25 @@ mod tests {
     fn test_ui_theme_prefs_persistence_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ui_prefs.json");
-        assert_eq!(UiThemePrefs::load_from(&path).theme, ThemePreference::System);
+        let defaults = UiThemePrefs::load_from(&path);
+        assert_eq!(defaults.theme, ThemePreference::System);
+        assert!(defaults.auto_refresh);
+        assert!(defaults.minimize_to_tray);
+
+        // Legacy JSON missing new fields must default them to true.
+        std::fs::write(&path, r#"{"theme":"light"}"#).unwrap();
+        let legacy = UiThemePrefs::load_from(&path);
+        assert_eq!(legacy.theme, ThemePreference::Light);
+        assert!(legacy.auto_refresh);
+        assert!(legacy.minimize_to_tray);
 
         let prefs = UiThemePrefs {
             theme: ThemePreference::Light,
+            auto_refresh: false,
+            minimize_to_tray: false,
         };
         prefs.save_to(&path).unwrap();
-        assert_eq!(UiThemePrefs::load_from(&path).theme, ThemePreference::Light);
+        let loaded = UiThemePrefs::load_from(&path);
+        assert_eq!(loaded, prefs);
     }
 }

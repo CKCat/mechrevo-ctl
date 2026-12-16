@@ -117,6 +117,19 @@ impl HardwareSwitch {
         matches!(self, Self::NumLock)
     }
 
+    /// Returns true if this switch controls a volatile/EC hardware flag managed and persisted by the daemon.
+    pub const fn is_ec_persisted(self) -> bool {
+        matches!(
+            self,
+            Self::WinLock
+                | Self::FnLock
+                | Self::UsbCharger
+                | Self::AcRecovery
+                | Self::Touchpad
+                | Self::Camera
+        )
+    }
+
     pub fn as_slug(self) -> &'static str {
         match self {
             Self::WinLock => "win-lock",

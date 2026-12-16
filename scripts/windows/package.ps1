@@ -121,22 +121,27 @@ pause
 '@
 [System.IO.File]::WriteAllText((Join-Path $stageDir 'install.cmd'), $installCmd, [System.Text.UTF8Encoding]::new($false))
 
-$uninstallCmd = @'
-@echo off
-cd /d "%~dp0"
-net session >nul 2>&1
-if %errorlevel% neq 0 (
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-    exit /b
+$uninstallLines = @(
+    '@echo off'
+    'cd /d "%TEMP%"'
+    'net session >nul 2>&1'
+    'if %errorlevel% neq 0 ('
+    '    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath ''%~f0'' -WorkingDirectory $env:TEMP -Verb RunAs"'
+    '    exit /b'
+    ')'
+    'set "TMP_PS1=%TEMP%\mechrevo-uninstall-%RANDOM%-%RANDOM%.ps1"'
+    'copy /y "%~dp0install.ps1" "%TMP_PS1%" >nul'
+    'if not exist "%TMP_PS1%" ('
+    '    echo [ERROR] Missing install.ps1 in "%~dp0".'
+    '    pause'
+    '    exit /b 1'
+    ')'
+    'set "PS_EXE=powershell"'
+    'where pwsh >nul 2>&1'
+    'if %errorlevel% equ 0 set "PS_EXE=pwsh"'
+    '(goto) 2>nul & ("%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%TMP_PS1%" -Action Uninstall || echo [ERROR] Uninstall failed.) & del /f /q "%TMP_PS1%" >nul 2>&1 & pause'
 )
-where pwsh >nul 2>&1
-if %errorlevel% equ 0 (
-    pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" -Action Uninstall
-) else (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" -Action Uninstall
-)
-pause
-'@
+$uninstallCmd = ($uninstallLines -join "`r`n") + "`r`n"
 [System.IO.File]::WriteAllText((Join-Path $stageDir 'uninstall.cmd'), $uninstallCmd, [System.Text.UTF8Encoding]::new($false))
 
 $readmeTxt = @'
@@ -148,13 +153,13 @@ MECHREVO Control Center (Rust Native) Offline Package
    - Or run in Administrator PowerShell: .\install.ps1 -Action Install
    - The installer automatically:
      * Installs bundled WHQL-signed UWACPIDriver (if not already present)
-     * Backs up / restores factory ICC calibration profiles and disables OEM GCUBridge
-     * Deploys binaries to C:\Program Files\MechrevoCtl and registers service MechrevoCtld
+     * Deploys bundled ICC calibration profiles to C:\Program Files\MechrevoCtl\icc and disables OEM GCUBridge
+     * Deploys binaries, install.ps1, and uninstall.cmd to C:\Program Files\MechrevoCtl and registers service MechrevoCtld
      * Creates a Start Menu shortcut "MECHREVO Control Center"
 
 2. Uninstall
-   - First quit mechrevo-gui.exe from the system tray (or Task Manager).
-   - Run uninstall.cmd or Administrator PowerShell: .\install.ps1 -Action Uninstall
+   - Run C:\Program Files\MechrevoCtl\uninstall.cmd (or the package uninstall.cmd)
+   - Or run in Administrator PowerShell: .\install.ps1 -Action Uninstall
 
 3. Common CLI commands (after adding C:\Program Files\MechrevoCtl to PATH)
    - mechrevo-ctl status                          # Hardware telemetry status

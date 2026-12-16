@@ -245,6 +245,27 @@ fn ensure_direct_ec_write_safe() -> Result<()> {
     Ok(())
 }
 
+fn update_persisted_daemon_state(
+    path: &std::path::Path,
+    mutate: impl FnOnce(&mut mechrevo::daemon::DaemonState),
+) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut state: mechrevo::daemon::DaemonState = if path.exists() {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    } else {
+        mechrevo::daemon::DaemonState::default()
+    };
+    mutate(&mut state);
+    if let Ok(json) = serde_json::to_string_pretty(&state) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
 fn cmd_profile(ctx: &SysfsContext, mode: &str) -> Result<()> {
     if let Some(resp) = send_ipc_command(&IpcRequest::Profile {
         mode: mode.to_string(),
@@ -265,24 +286,9 @@ fn cmd_profile(ctx: &SysfsContext, mode: &str) -> Result<()> {
         let backend = mechrevo::backend::windows::WindowsBackend::open()?;
         let res = backend.apply_profile(mode)?;
         let state_file = mechrevo::daemon::default_state_file_path();
-        if let Some(parent) = state_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let existing_state: mechrevo::daemon::DaemonState = if state_file.exists() {
-            std::fs::read_to_string(&state_file)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            mechrevo::daemon::DaemonState::default()
-        };
-        let updated_state = mechrevo::daemon::DaemonState {
-            charge_threshold: existing_state.charge_threshold,
-            manual_profile: Some(mode.to_string()),
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&updated_state) {
-            let _ = std::fs::write(&state_file, json);
-        }
+        update_persisted_daemon_state(&state_file, |st| {
+            st.manual_profile = Some(mode.to_string());
+        });
         println!("[+] {}", res.message);
         Ok(())
     }
@@ -300,24 +306,9 @@ fn cmd_profile(ctx: &SysfsContext, mode: &str) -> Result<()> {
 
         // 若无守护进程在运行 (本地 root 执行模式)，持久化 Profile 锁定状态至磁盘
         let state_file = ctx.resolve(mechrevo::daemon::DEFAULT_STATE_FILE_PATH);
-        if let Some(parent) = state_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let existing_state: mechrevo::daemon::DaemonState = if state_file.exists() {
-            std::fs::read_to_string(&state_file)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            mechrevo::daemon::DaemonState::default()
-        };
-        let updated_state = mechrevo::daemon::DaemonState {
-            charge_threshold: existing_state.charge_threshold,
-            manual_profile: Some(mode.to_string()),
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&updated_state) {
-            let _ = std::fs::write(&state_file, json);
-        }
+        update_persisted_daemon_state(&state_file, |st| {
+            st.manual_profile = Some(mode.to_string());
+        });
 
         println!(
             "[+] Successfully switched to [{}]: {}",
@@ -350,24 +341,9 @@ fn cmd_battery(ctx: &SysfsContext, threshold: u32) -> Result<()> {
         let backend = mechrevo::backend::windows::WindowsBackend::open()?;
         backend.set_charge_threshold(threshold)?;
         let state_file = mechrevo::daemon::default_state_file_path();
-        if let Some(parent) = state_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let existing_state: mechrevo::daemon::DaemonState = if state_file.exists() {
-            std::fs::read_to_string(&state_file)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            mechrevo::daemon::DaemonState::default()
-        };
-        let updated_state = mechrevo::daemon::DaemonState {
-            charge_threshold: Some(threshold),
-            manual_profile: existing_state.manual_profile,
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&updated_state) {
-            let _ = std::fs::write(&state_file, json);
-        }
+        update_persisted_daemon_state(&state_file, |st| {
+            st.charge_threshold = Some(threshold);
+        });
         println!("[+] Battery charge threshold set to {}%", threshold);
         Ok(())
     }
@@ -379,24 +355,9 @@ fn cmd_battery(ctx: &SysfsContext, threshold: u32) -> Result<()> {
 
         // 若无守护进程在运行 (本地 root 执行模式)，持久化电池阈值至磁盘
         let state_file = ctx.resolve(mechrevo::daemon::DEFAULT_STATE_FILE_PATH);
-        if let Some(parent) = state_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let existing_state: mechrevo::daemon::DaemonState = if state_file.exists() {
-            std::fs::read_to_string(&state_file)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            mechrevo::daemon::DaemonState::default()
-        };
-        let updated_state = mechrevo::daemon::DaemonState {
-            charge_threshold: Some(threshold),
-            manual_profile: existing_state.manual_profile,
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&updated_state) {
-            let _ = std::fs::write(&state_file, json);
-        }
+        update_persisted_daemon_state(&state_file, |st| {
+            st.charge_threshold = Some(threshold);
+        });
 
         println!(
             "[+] Battery charge threshold set to {}% (Note: If battery continues charging past limit, toggle conservation mode once in BIOS/Windows to initialize EC register 0x087F)",
@@ -423,6 +384,10 @@ fn cmd_keyboard(ctx: &SysfsContext, brightness: u32) -> Result<()> {
         ensure_direct_ec_write_safe()?;
         let backend = mechrevo::backend::windows::WindowsBackend::open()?;
         backend.set_keyboard_brightness(brightness)?;
+        let state_file = mechrevo::daemon::default_state_file_path();
+        update_persisted_daemon_state(&state_file, |st| {
+            st.keyboard_brightness = Some(brightness);
+        });
         println!("[+] Keyboard brightness set to {}%", brightness);
         Ok(())
     }
@@ -431,6 +396,10 @@ fn cmd_keyboard(ctx: &SysfsContext, brightness: u32) -> Result<()> {
     {
         let kbd_drv = KeyboardDriver::new(ctx.clone());
         kbd_drv.set_brightness_percent(brightness)?;
+        let state_file = ctx.resolve(mechrevo::daemon::DEFAULT_STATE_FILE_PATH);
+        update_persisted_daemon_state(&state_file, |st| {
+            st.keyboard_brightness = Some(brightness);
+        });
         println!("[+] Keyboard brightness set to {}%", brightness);
         Ok(())
     }
@@ -454,12 +423,20 @@ fn cmd_fan_boost(ctx: &SysfsContext, state: &str) -> Result<()> {
         ensure_direct_ec_write_safe()?;
         let backend = mechrevo::backend::windows::WindowsBackend::open()?;
         backend.set_fan_boost(enable)?;
+        let state_file = mechrevo::daemon::default_state_file_path();
+        update_persisted_daemon_state(&state_file, |st| {
+            st.fan_boost = Some(enable);
+        });
     }
 
     #[cfg(not(windows))]
     {
         let fan_drv = FanDriver::new(ctx.clone());
         fan_drv.set_fan_boost(enable)?;
+        let state_file = ctx.resolve(mechrevo::daemon::DEFAULT_STATE_FILE_PATH);
+        update_persisted_daemon_state(&state_file, |st| {
+            st.fan_boost = Some(enable);
+        });
     }
     let state_msg = if enable {
         "enabled (maximum cooling)"
@@ -678,6 +655,9 @@ fn cmd_refresh(hz: Option<u32>) -> Result<()> {
             }
             Some(target_hz) => {
                 set_primary_display_refresh(target_hz)?;
+                let mut prefs = mechrevo::backend::windows::display::DisplayPrefs::load_default();
+                prefs.preferred_ac_hz = Some(target_hz);
+                let _ = prefs.save_default();
                 println!("[+] Primary display refresh rate set to {} Hz", target_hz);
                 Ok(())
             }
@@ -827,6 +807,12 @@ fn cmd_switch(name: Option<&str>, state: Option<&str>) -> Result<()> {
         }
         let backend = mechrevo::backend::windows::WindowsBackend::open()?;
         backend.set_switch(sw, enable)?;
+        if sw.is_ec_persisted() {
+            let state_file = mechrevo::daemon::default_state_file_path();
+            update_persisted_daemon_state(&state_file, |st| {
+                st.switches.set(sw, enable);
+            });
+        }
         println!("[+] {} set to {}", sw.as_slug(), if enable { "on" } else { "off" });
         Ok(())
     }
@@ -978,7 +964,7 @@ fn cmd_color(action: Option<&str>, value: Option<&str>) -> Result<()> {
             Ok(())
         }
         "reset" => {
-            let mut s = DisplayColorSettings::default();
+            let mut s = DisplayColorSettings::load_default();
             s.apply_preset(ColorPreset::Standard);
             apply_display_color(&s)?;
             s.save_default()?;
@@ -1006,6 +992,9 @@ fn cmd_color(action: Option<&str>, value: Option<&str>) -> Result<()> {
                     )
                 })?;
                 clear_icc_profile(&active)?;
+                let mut s = DisplayColorSettings::load_default();
+                s.icc_profile_path = None;
+                let _ = s.save_default();
                 println!("[+] Disassociated monitor ICC profile: {}", active);
                 return Ok(());
             }
@@ -1024,6 +1013,9 @@ fn cmd_color(action: Option<&str>, value: Option<&str>) -> Result<()> {
                     })?
             };
             let applied = apply_icc_profile(&resolved_path)?;
+            let mut s = DisplayColorSettings::load_default();
+            s.icc_profile_path = Some(resolved_path.to_string_lossy().to_string());
+            let _ = s.save_default();
             println!("[+] Applied monitor ICC calibration profile: {}", applied);
             Ok(())
         }

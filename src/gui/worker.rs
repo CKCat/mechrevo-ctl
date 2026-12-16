@@ -32,6 +32,7 @@ pub enum IpcAction {
     SetRefreshRate(u32),
     FetchDetailedSysInfo,
     FetchColorState,
+    RestoreStartupColor,
     ApplyDisplayColor(DisplayColorSettings),
     ApplyIccProfile(String),
     ClearIccProfile(String),
@@ -567,7 +568,14 @@ pub fn spawn_worker(
                         let _ = result_tx.send(collect_color_state());
                         wake_ui();
                     }
-                    IpcAction::ApplyDisplayColor(settings) => {
+                    IpcAction::RestoreStartupColor => {
+                        color::restore_saved_display_color_and_icc();
+                    }
+                    IpcAction::ApplyDisplayColor(mut settings) => {
+                        if settings.icc_profile_path.is_none() {
+                            settings.icc_profile_path =
+                                DisplayColorSettings::load_default().icc_profile_path;
+                        }
                         let applied = if hosted_by_tray && cfg!(windows) {
                             match settings.save_default() {
                                 Ok(()) => {
@@ -610,6 +618,9 @@ pub fn spawn_worker(
                     IpcAction::ApplyIccProfile(path_str) => {
                         match color::apply_icc_profile(std::path::Path::new(&path_str)) {
                             Ok(name) => {
+                                let mut saved = DisplayColorSettings::load_default();
+                                saved.icc_profile_path = Some(path_str);
+                                let _ = saved.save_default();
                                 let _ = result_tx.send(IpcResult::ActionResponse {
                                     success: true,
                                     message: format!("ICC profile applied: {name}"),
@@ -625,6 +636,9 @@ pub fn spawn_worker(
                     IpcAction::ClearIccProfile(name) => {
                         match color::clear_icc_profile(&name) {
                             Ok(()) => {
+                                let mut saved = DisplayColorSettings::load_default();
+                                saved.icc_profile_path = None;
+                                let _ = saved.save_default();
                                 let _ = result_tx.send(IpcResult::ActionResponse {
                                     success: true,
                                     message: format!("ICC profile removed: {name}"),

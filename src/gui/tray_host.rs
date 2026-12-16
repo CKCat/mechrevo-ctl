@@ -237,36 +237,47 @@ mod win_host {
         thread::Builder::new()
             .name("mechrevo-tray-worker".to_string())
             .spawn(move || {
-                let color_settings = DisplayColorSettings::load_default();
-                if color_settings.enabled {
-                    let _ = color::apply_display_color(&color_settings);
-                }
+                color::restore_saved_display_color_and_icc();
 
                 let mut display_prefs = DisplayPrefs::load_default();
-                let mut cached_display = if display_prefs.auto_refresh_dc {
-                    display::query_primary_display_refresh().ok()
-                } else {
-                    None
-                };
+                let mut cached_display =
+                    if display_prefs.auto_refresh_dc || display_prefs.preferred_ac_hz.is_some() {
+                        display::query_primary_display_refresh().ok()
+                    } else {
+                        None
+                    };
                 let mut last_ac_online: Option<bool> = None;
 
                 let handle_telemetry = |info: SystemInfoReport,
                                         last_ac: &mut Option<bool>,
                                         prefs: &mut DisplayPrefs,
                                         disp_opt: &mut Option<display::DisplayRefreshInfo>| {
-                    if prefs.auto_refresh_dc {
+                    if prefs.auto_refresh_dc
+                        || (last_ac.is_none() && prefs.preferred_ac_hz.is_some())
+                    {
                         if disp_opt.is_none() {
                             *disp_opt = display::query_primary_display_refresh().ok();
                         }
-                        if let Some(ref disp) = *disp_opt {
-                            if let Some(target_hz) = RefreshPolicy::evaluate_ac_transition(
-                                *last_ac,
-                                info.ac_online,
-                                prefs,
-                                disp,
-                            ) {
-                                let _ = prefs.save_default();
-                                let _ = display::set_primary_display_refresh(target_hz);
+                        if let Some(ref mut disp) = *disp_opt {
+                            let target = if last_ac.is_none() {
+                                RefreshPolicy::evaluate_startup_target(info.ac_online, prefs, disp)
+                            } else if prefs.auto_refresh_dc {
+                                RefreshPolicy::evaluate_ac_transition(
+                                    *last_ac,
+                                    info.ac_online,
+                                    prefs,
+                                    disp,
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(target_hz) = target {
+                                if prefs.auto_refresh_dc {
+                                    let _ = prefs.save_default();
+                                }
+                                if display::set_primary_display_refresh(target_hz).is_ok() {
+                                    disp.current_hz = target_hz;
+                                }
                             }
                         }
                     }

@@ -89,6 +89,9 @@ pub struct DisplayColorSettings {
     pub green_percent: u32,
     /// Blue channel gain percentage (`50..=150`, `100` = neutral).
     pub blue_percent: u32,
+    /// Persisted monitor ICC/ICM profile path to verify and re-apply on startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icc_profile_path: Option<String>,
 }
 
 impl Default for DisplayColorSettings {
@@ -103,6 +106,7 @@ impl Default for DisplayColorSettings {
             red_percent: 100,
             green_percent: 100,
             blue_percent: 100,
+            icc_profile_path: None,
         }
     }
 }
@@ -111,7 +115,11 @@ impl DisplayColorSettings {
     pub fn apply_preset(&mut self, preset: ColorPreset) {
         match preset {
             ColorPreset::Standard => {
-                *self = Self::default();
+                let icc_profile_path = self.icc_profile_path.take();
+                *self = Self {
+                    icc_profile_path,
+                    ..Self::default()
+                };
             }
             ColorPreset::Vivid => {
                 self.enabled = true;
@@ -175,6 +183,7 @@ impl DisplayColorSettings {
             red_percent: self.red_percent.clamp(50, 150),
             green_percent: self.green_percent.clamp(50, 150),
             blue_percent: self.blue_percent.clamp(50, 150),
+            icc_profile_path: self.icc_profile_path.clone(),
         }
     }
 
@@ -221,6 +230,48 @@ impl DisplayColorSettings {
 
     pub fn save_default(&self) -> Result<()> {
         self.save_to(&Self::default_path())
+    }
+}
+
+/// Returns `Some(path)` when a saved ICC profile exists on disk and does not match the currently active profile filename.
+pub fn pending_icc_restore_path(
+    saved_path: Option<&str>,
+    active_icc_name: Option<&str>,
+) -> Option<PathBuf> {
+    let path_str = saved_path?.trim();
+    if path_str.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(path_str);
+    if !path.is_file() {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?;
+    if active_icc_name.is_some_and(|cur| cur.eq_ignore_ascii_case(file_name)) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Loads `display_color.json` and applies saved color enhancement (if enabled)
+/// plus saved monitor ICC profile (if missing from active WCS association).
+pub fn restore_saved_display_color_and_icc() {
+    let settings = DisplayColorSettings::load_default();
+    if settings.enabled {
+        if let Err(e) = apply_display_color(&settings) {
+            tracing::warn!("Failed to restore saved display color settings: {e}");
+        }
+    }
+    let active_icc = get_active_monitor_icc_profile();
+    if let Some(icc_path) =
+        pending_icc_restore_path(settings.icc_profile_path.as_deref(), active_icc.as_deref())
+    {
+        if let Err(e) = apply_icc_profile(&icc_path) {
+            tracing::warn!(
+                "Failed to restore saved ICC profile '{}': {e}",
+                icc_path.display()
+            );
+        }
     }
 }
 
@@ -978,5 +1029,75 @@ mod tests {
         let found = discover_icc_profiles_in_dirs(&search_dirs);
         assert_eq!(found.len(), 1);
         assert_eq!(PathBuf::from(&found[0].path), expected);
+    }
+
+    #[test]
+    fn test_display_color_icc_path_persists_and_survives_standard_reset() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("display_color.json");
+
+        // Legacy JSON missing icc_profile_path must load cleanly.
+        std::fs::write(
+            &path,
+            r#"{"enabled":true,"preset":"vivid","brightness":4,"color_temp_k":6500,"saturation_percent":125,"gamma":1.05,"red_percent":100,"green_percent":100,"blue_percent":100}"#,
+        )
+        .unwrap();
+        let legacy = DisplayColorSettings::load_from(&path);
+        assert_eq!(legacy.icc_profile_path, None);
+
+        let mut settings = DisplayColorSettings {
+            icc_profile_path: Some(r"C:\Program Files\MechrevoCtl\icc\TMA2031.icm".to_string()),
+            ..DisplayColorSettings::default()
+        };
+        settings.apply_preset(ColorPreset::Gaming);
+        assert_eq!(
+            settings.icc_profile_path.as_deref(),
+            Some(r"C:\Program Files\MechrevoCtl\icc\TMA2031.icm")
+        );
+        settings.apply_preset(ColorPreset::Standard);
+        assert_eq!(
+            settings.icc_profile_path.as_deref(),
+            Some(r"C:\Program Files\MechrevoCtl\icc\TMA2031.icm")
+        );
+
+        settings.save_to(&path).unwrap();
+        let loaded = DisplayColorSettings::load_from(&path);
+        assert_eq!(
+            loaded.icc_profile_path.as_deref(),
+            Some(r"C:\Program Files\MechrevoCtl\icc\TMA2031.icm")
+        );
+    }
+
+    #[test]
+    fn test_pending_icc_restore_path_logic() {
+        let dir = tempdir().unwrap();
+        let icc_file = dir.path().join("TMA2031_B025AA6B68A9.icm");
+        std::fs::write(&icc_file, b"icc-data").unwrap();
+        let icc_str = icc_file.to_string_lossy().to_string();
+
+        assert_eq!(
+            pending_icc_restore_path(Some(&icc_str), None),
+            Some(icc_file.clone())
+        );
+        assert_eq!(
+            pending_icc_restore_path(Some(&icc_str), Some("Other.icm")),
+            Some(icc_file.clone())
+        );
+        assert_eq!(
+            pending_icc_restore_path(
+                Some(&icc_str),
+                Some("tma2031_b025aa6b68a9.icm")
+            ),
+            None
+        );
+
+        let missing = dir.path().join("Missing.icm");
+        assert_eq!(
+            pending_icc_restore_path(
+                Some(&missing.to_string_lossy()),
+                None
+            ),
+            None
+        );
     }
 }

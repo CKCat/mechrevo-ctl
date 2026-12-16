@@ -78,6 +78,7 @@ pub struct MechrevoGuiApp {
     detailed_sysinfo: Option<SystemHardwareInfo>,
     sysinfo_loading: bool,
     last_ac_online: Option<bool>,
+    startup_refresh_applied: bool,
     tray_handle: Arc<Mutex<Option<TrayServiceHandle>>>,
     tray_rx: Receiver<TrayCommand>,
     force_quit: Arc<AtomicBool>,
@@ -111,8 +112,9 @@ impl MechrevoGuiApp {
         // Setup CJK fallback font
         setup_custom_fonts(&cc.egui_ctx);
 
-        // Resolve and apply initial theme (defaults to System Light/Dark preference)
-        let theme_pref = theme::UiThemePrefs::load_default().theme;
+        // Resolve and apply initial theme & UI preferences
+        let ui_prefs = theme::UiThemePrefs::load_default();
+        let theme_pref = ui_prefs.theme;
         let resolved_theme = theme::resolve_theme(
             theme_pref,
             theme::detect_system_is_dark(cc.integration_info.system_theme),
@@ -134,6 +136,7 @@ impl MechrevoGuiApp {
             !start_minimized,
             hosted_by_tray,
         );
+        auto_refresh_active.store(ui_prefs.auto_refresh, Ordering::Relaxed);
 
         let force_quit = Arc::new(AtomicBool::new(false));
         let panel_close_from_host = Arc::new(AtomicBool::new(false));
@@ -241,13 +244,14 @@ impl MechrevoGuiApp {
         };
 
         let display_prefs = DisplayPrefs::load_default();
-        if display_prefs.auto_refresh_dc {
+        if !hosted_by_tray && (display_prefs.auto_refresh_dc || display_prefs.preferred_ac_hz.is_some())
+        {
             let _ = action_tx.send(IpcAction::FetchPhase2State);
         }
 
         let color_settings = DisplayColorSettings::load_default();
-        if !hosted_by_tray && color_settings.enabled {
-            let _ = action_tx.send(IpcAction::ApplyDisplayColor(color_settings.clone()));
+        if !hosted_by_tray {
+            let _ = action_tx.send(IpcAction::RestoreStartupColor);
         }
 
         let brand_logo = icons::load_app_logo_rgba().and_then(|(rgba, w, h)| {
@@ -268,7 +272,7 @@ impl MechrevoGuiApp {
             is_window_visible,
             auto_refresh_active,
             status_message: None,
-            auto_refresh: true,
+            auto_refresh: ui_prefs.auto_refresh,
             custom_battery_th: 80,
             custom_kbd_br: 50,
             is_loading: false,
@@ -287,6 +291,7 @@ impl MechrevoGuiApp {
             detailed_sysinfo: None,
             sysinfo_loading: false,
             last_ac_online: None,
+            startup_refresh_applied: false,
             tray_handle: shared_tray,
             tray_rx,
             force_quit,
@@ -301,9 +306,18 @@ impl MechrevoGuiApp {
             resolved_theme,
             last_system_theme_check: Instant::now(),
             window_visible: !start_minimized,
-            minimize_to_tray: true,
+            minimize_to_tray: ui_prefs.minimize_to_tray,
             autostart: is_autostart_enabled(),
         }
+    }
+
+    fn save_ui_prefs(&self) {
+        let _ = (theme::UiThemePrefs {
+            theme: self.theme_pref,
+            auto_refresh: self.auto_refresh,
+            minimize_to_tray: self.minimize_to_tray,
+        })
+        .save_default();
     }
 
     fn set_window_visibility(&mut self, ctx: &egui::Context, visible: bool) {
@@ -699,15 +713,30 @@ impl eframe::App for MechrevoGuiApp {
                 IpcResult::Info(info) => {
                     self.custom_battery_th = info.battery_threshold.unwrap_or(self.custom_battery_th);
                     self.custom_kbd_br = info.keyboard_brightness.unwrap_or(self.custom_kbd_br);
-                    if let Some(ref disp) = self.display_info {
-                        if let Some(target_hz) = RefreshPolicy::evaluate_ac_transition(
-                            self.last_ac_online,
-                            info.ac_online,
-                            &mut self.display_prefs,
-                            disp,
-                        ) {
-                            let _ = self.display_prefs.save_default();
-                            let _ = self.action_tx.send(IpcAction::SetRefreshRate(target_hz));
+                    if !self.hosted_by_tray {
+                        if let Some(ref mut disp) = self.display_info {
+                            let target = if !self.startup_refresh_applied {
+                                self.startup_refresh_applied = true;
+                                RefreshPolicy::evaluate_startup_target(
+                                    info.ac_online,
+                                    &mut self.display_prefs,
+                                    disp,
+                                )
+                            } else {
+                                RefreshPolicy::evaluate_ac_transition(
+                                    self.last_ac_online,
+                                    info.ac_online,
+                                    &mut self.display_prefs,
+                                    disp,
+                                )
+                            };
+                            if let Some(target_hz) = target {
+                                if self.display_prefs.auto_refresh_dc {
+                                    let _ = self.display_prefs.save_default();
+                                }
+                                disp.current_hz = target_hz;
+                                let _ = self.action_tx.send(IpcAction::SetRefreshRate(target_hz));
+                            }
                         }
                     }
                     self.last_ac_online = Some(info.ac_online);
@@ -717,12 +746,30 @@ impl eframe::App for MechrevoGuiApp {
                     mux,
                     mux_error,
                     switches,
-                    display,
+                    mut display,
                 } => {
                     self.phase2_loaded_once = true;
                     self.mux_mode = mux;
                     self.mux_error = mux_error;
                     self.switches = switches;
+                    if !self.hosted_by_tray && !self.startup_refresh_applied {
+                        if let (Some(ac_online), Some(ref mut disp)) =
+                            (self.last_ac_online, &mut display)
+                        {
+                            self.startup_refresh_applied = true;
+                            if let Some(target_hz) = RefreshPolicy::evaluate_startup_target(
+                                ac_online,
+                                &mut self.display_prefs,
+                                disp,
+                            ) {
+                                if self.display_prefs.auto_refresh_dc {
+                                    let _ = self.display_prefs.save_default();
+                                }
+                                disp.current_hz = target_hz;
+                                let _ = self.action_tx.send(IpcAction::SetRefreshRate(target_hz));
+                            }
+                        }
+                    }
                     self.display_info = display;
                 }
                 IpcResult::DetailedSysInfo(hw) => {
@@ -734,6 +781,8 @@ impl eframe::App for MechrevoGuiApp {
                     icc_profiles,
                 } => {
                     self.color_loaded_once = true;
+                    self.color_settings.icc_profile_path =
+                        DisplayColorSettings::load_default().icc_profile_path;
                     if let Some(ref cur) = active_icc {
                         if let Some(pos) = icc_profiles
                             .iter()
@@ -909,7 +958,7 @@ impl eframe::App for MechrevoGuiApp {
                         });
                         if next_pref != self.theme_pref {
                             self.theme_pref = next_pref;
-                            let _ = (theme::UiThemePrefs { theme: next_pref }).save_default();
+                            self.save_ui_prefs();
                             self.resolved_theme = theme::resolve_theme(
                                 next_pref,
                                 theme::detect_system_is_dark(frame_system_theme),
@@ -923,10 +972,15 @@ impl eframe::App for MechrevoGuiApp {
                         if auto_resp.changed() {
                             self.auto_refresh_active
                                 .store(self.auto_refresh, Ordering::Relaxed);
+                            self.save_ui_prefs();
                         }
 
-                        ui.checkbox(&mut self.minimize_to_tray, "关闭最小化到托盘")
+                        let minimize_resp = ui
+                            .checkbox(&mut self.minimize_to_tray, "关闭最小化到托盘")
                             .on_hover_text("点击关闭窗口按钮时最小化到系统托盘，而非退出程序");
+                        if minimize_resp.changed() {
+                            self.save_ui_prefs();
+                        }
 
                         let autostart_resp = ui
                             .checkbox(&mut self.autostart, "开机静默自启")

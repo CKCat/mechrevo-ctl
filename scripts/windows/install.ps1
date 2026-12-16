@@ -69,6 +69,34 @@ function Deploy-BundledIccProfiles {
     Write-Host "[+] Deployed $($icmFiles.Count) bundled ICC profile(s) to $destIcc"
 }
 
+function Write-UninstallWrapper {
+    param([Parameter(Mandatory = $true)][string]$InstallDir)
+
+    $uninstallLines = @(
+        '@echo off'
+        'cd /d "%TEMP%"'
+        'net session >nul 2>&1'
+        'if %errorlevel% neq 0 ('
+        '    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath ''%~f0'' -WorkingDirectory $env:TEMP -Verb RunAs"'
+        '    exit /b'
+        ')'
+        'set "TMP_PS1=%TEMP%\mechrevo-uninstall-%RANDOM%-%RANDOM%.ps1"'
+        'copy /y "%~dp0install.ps1" "%TMP_PS1%" >nul'
+        'if not exist "%TMP_PS1%" ('
+        '    echo [ERROR] Missing install.ps1 in "%~dp0".'
+        '    pause'
+        '    exit /b 1'
+        ')'
+        'set "PS_EXE=powershell"'
+        'where pwsh >nul 2>&1'
+        'if %errorlevel% equ 0 set "PS_EXE=pwsh"'
+        '(goto) 2>nul & ("%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%TMP_PS1%" -Action Uninstall || echo [ERROR] Uninstall failed.) & del /f /q "%TMP_PS1%" >nul 2>&1 & pause'
+    )
+    $uninstallContent = ($uninstallLines -join "`r`n") + "`r`n"
+    $destPath = Join-Path $InstallDir 'uninstall.cmd'
+    [System.IO.File]::WriteAllText($destPath, $uninstallContent, [System.Text.UTF8Encoding]::new($false))
+}
+
 function Remove-GuiShortcuts {
     param(
         [string]$ShortcutDir,
@@ -200,14 +228,36 @@ if ($Action -eq 'Uninstall') {
 
     if (Test-Path -LiteralPath $InstallDir) {
         if ($InstallDir -match 'MechrevoCtl') {
-            Remove-Item -LiteralPath $InstallDir -Recurse -Force
-            Write-Host "[+] Removed install directory: $InstallDir"
+            $resolvedInstallDir = (Resolve-Path -LiteralPath $InstallDir).Path.TrimEnd('\')
+            $currentLocation = (Get-Location).Path.TrimEnd('\')
+            if ($currentLocation.Equals($resolvedInstallDir, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $currentLocation.StartsWith(($resolvedInstallDir + '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+                $safeDir = if ($env:TEMP -and (Test-Path -LiteralPath $env:TEMP)) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+                Set-Location -LiteralPath $safeDir
+            }
+
+            $removed = $false
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+                try {
+                    Remove-Item -LiteralPath $InstallDir -Recurse -Force
+                    $removed = $true
+                    break
+                } catch {
+                    if ($attempt -ge 5) {
+                        throw
+                    }
+                    [System.Threading.Thread]::Sleep(200)
+                }
+            }
+            if ($removed) {
+                Write-Host "[+] Removed install directory: $InstallDir"
+            }
         } else {
             Write-Warning "Safety guard: skipped removing non-default directory $InstallDir"
         }
     }
 
-    Write-Host '[*] Note: UWACPIDriver and factory NVRAM backup (C:\ProgramData\mechrevo\nvram_backup.bin) were preserved.'
+    Write-Host '[*] Note: UWACPIDriver, saved configuration files, and factory NVRAM backup (C:\ProgramData\mechrevo\nvram_backup.bin) were preserved.'
     Write-Host '[+] Uninstall complete.'
     exit 0
 }
@@ -277,6 +327,7 @@ foreach ($bin in $binaries) {
     Copy-Item -LiteralPath (Join-Path $SourceDir $bin) -Destination (Join-Path $InstallDir $bin) -Force
 }
 Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $InstallDir 'install.ps1') -Force
+Write-UninstallWrapper -InstallDir $InstallDir
 
 $iconCandidate1 = Join-Path (Join-Path $SourceDir 'gui') 'controlcenter_MR.ico'
 $iconCandidate2 = Join-Path (Join-Path (Join-Path $PSScriptRoot '..\..') 'gui') 'controlcenter_MR.ico'

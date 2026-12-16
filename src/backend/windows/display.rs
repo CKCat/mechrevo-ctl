@@ -114,6 +114,23 @@ impl RefreshPolicy {
             }
         }
     }
+
+    /// Evaluates the initial refresh rate to apply once on startup from saved `DisplayPrefs`.
+    pub fn evaluate_startup_target(
+        ac_online: bool,
+        prefs: &mut DisplayPrefs,
+        info: &DisplayRefreshInfo,
+    ) -> Option<u32> {
+        if prefs.auto_refresh_dc {
+            return Self::evaluate_ac_transition(None, ac_online, prefs, info);
+        }
+        let target = prefs.preferred_ac_hz?;
+        if info.supported_hz.contains(&target) && target != info.current_hz {
+            Some(target)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -328,5 +345,42 @@ mod tests {
         prefs.save_to(&path).unwrap();
         let loaded = DisplayPrefs::load_from(&path);
         assert_eq!(loaded, prefs);
+    }
+
+    #[test]
+    fn test_refresh_policy_startup_target_restores_preferred_hz_even_when_auto_dc_off() {
+        let mut prefs = DisplayPrefs {
+            auto_refresh_dc: false,
+            preferred_ac_hz: Some(165),
+        };
+        assert_eq!(
+            RefreshPolicy::evaluate_startup_target(true, &mut prefs, &sample_info(60)),
+            Some(165)
+        );
+        assert_eq!(
+            RefreshPolicy::evaluate_startup_target(true, &mut prefs, &sample_info(165)),
+            None
+        );
+
+        prefs.preferred_ac_hz = Some(240);
+        assert_eq!(
+            RefreshPolicy::evaluate_startup_target(true, &mut prefs, &sample_info(60)),
+            None
+        );
+
+        let mut dc_prefs = DisplayPrefs {
+            auto_refresh_dc: true,
+            preferred_ac_hz: None,
+        };
+        assert_eq!(
+            RefreshPolicy::evaluate_startup_target(false, &mut dc_prefs, &sample_info(165)),
+            Some(60)
+        );
+        assert_eq!(dc_prefs.preferred_ac_hz, Some(165));
+
+        assert_eq!(
+            RefreshPolicy::evaluate_startup_target(true, &mut dc_prefs, &sample_info(60)),
+            Some(165)
+        );
     }
 }
