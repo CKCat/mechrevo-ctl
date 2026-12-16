@@ -4,10 +4,13 @@ use eframe::egui::{self, Color32, Image, Response, Sense, Stroke, Vec2};
 
 use super::theme;
 
-pub const APP_LOGO_ICO: &[u8] = include_bytes!("../../gui/controlcenter_MR.ico");
-pub const TRAY_OFFICE_ICO: &[u8] = include_bytes!("../../gui/TrayIcon/tray_icon_office_mode.ico");
-pub const TRAY_BALANCED_ICO: &[u8] = include_bytes!("../../gui/TrayIcon/tray_icon_gaming_mode.ico");
-pub const TRAY_TURBO_ICO: &[u8] = include_bytes!("../../gui/TrayIcon/tray_icon_turbo_mode.ico");
+pub const APP_LOGO_PNG: &[u8] = include_bytes!("../../gui/mechrevo-control-center.png");
+pub const TRAY_OFFICE_PNG: &[u8] =
+    include_bytes!("../../gui/TrayIcon/tray_icon_office_mode.png");
+pub const TRAY_BALANCED_PNG: &[u8] =
+    include_bytes!("../../gui/TrayIcon/tray_icon_gaming_mode.png");
+pub const TRAY_TURBO_PNG: &[u8] =
+    include_bytes!("../../gui/TrayIcon/tray_icon_turbo_mode.png");
 
 pub const SVG_CHECK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>"#;
 
@@ -122,203 +125,26 @@ pub fn render_icon_button(
     resp
 }
 
-/// Extracts the payload slice of the first image entry from an `.ico` container.
-pub fn extract_first_ico_entry(ico: &[u8]) -> Option<&[u8]> {
-    // ICONDIR (6 bytes: reserved=0, type=1, count>=1) + first ICONDIRENTRY (16 bytes)
-    if ico.len() < 22 {
-        return None;
-    }
-    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
-    let res_type = u16::from_le_bytes([ico[2], ico[3]]);
-    let count = u16::from_le_bytes([ico[4], ico[5]]);
-    if reserved != 0 || res_type != 1 || count == 0 {
-        return None;
-    }
-
-    let data_size = usize::try_from(u32::from_le_bytes([ico[14], ico[15], ico[16], ico[17]])).ok()?;
-    let data_offset = usize::try_from(u32::from_le_bytes([ico[18], ico[19], ico[20], ico[21]])).ok()?;
-    let end = data_offset.checked_add(data_size)?;
-    if data_size == 0 || end > ico.len() {
-        return None;
-    }
-    Some(&ico[data_offset..end])
+/// Decodes an embedded or external PNG buffer into top-down RGBA8 pixels.
+pub fn decode_png_rgba(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let icon = eframe::icon_data::from_png_bytes(png).ok()?;
+    Some((icon.rgba, icon.width, icon.height))
 }
 
-/// Converts a 32-bit BGRA pixel buffer to RGBA in place.
-pub fn bgra_to_rgba_in_place(buf: &mut [u8]) {
-    for px in buf.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-}
-
-/// Decodes the first image entry of an `.ico` buffer (PNG or BI_RGB BMP/DIB) into top-down RGBA8 pixels.
-pub fn decode_ico_rgba(ico: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-
-    let entry = extract_first_ico_entry(ico)?;
-    if entry.starts_with(&PNG_MAGIC) {
-        let icon = eframe::icon_data::from_png_bytes(entry).ok()?;
-        return Some((icon.rgba, icon.width, icon.height));
-    }
-
-    decode_dib_ico_entry(entry)
-}
-
-fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    let slice = bytes.get(offset..offset.checked_add(2)?)?;
-    Some(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_le_i32(bytes: &[u8], offset: usize) -> Option<i32> {
-    let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn and_mask_is_transparent(
-    and_data: Option<&[u8]>,
-    and_stride: usize,
-    src_y: usize,
-    x: usize,
-) -> bool {
-    let Some(mask) = and_data else {
-        return false;
-    };
-    let Some(row) = mask.get(src_y * and_stride..(src_y + 1) * and_stride) else {
-        return false;
-    };
-    let byte = row.get(x / 8).copied().unwrap_or(0);
-    let bit = 7 - (x % 8);
-    ((byte >> bit) & 1) != 0
-}
-
-fn decode_dib_ico_entry(entry: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    let bi_size = usize::try_from(read_le_u32(entry, 0)?).ok()?;
-    if bi_size < 40 || entry.len() < bi_size {
-        return None;
-    }
-
-    let bi_width = read_le_i32(entry, 4)?;
-    let bi_height = read_le_i32(entry, 8)?;
-    let bi_planes = read_le_u16(entry, 12)?;
-    let bi_bpp = read_le_u16(entry, 14)?;
-    let bi_compression = read_le_u32(entry, 16)?;
-    let bi_clr_used = read_le_u32(entry, 32)?;
-
-    if bi_width <= 0 || bi_height == 0 || bi_planes != 1 || bi_compression != 0 {
-        return None;
-    }
-    if !matches!(bi_bpp, 4 | 8 | 24 | 32) {
-        return None;
-    }
-
-    let width_u32 = u32::try_from(bi_width).ok()?;
-    let height_u32 = bi_height.unsigned_abs() / 2;
-    if height_u32 == 0 {
-        return None;
-    }
-    let width = usize::try_from(width_u32).ok()?;
-    let height = usize::try_from(height_u32).ok()?;
-    let top_down = bi_height < 0;
-
-    let default_palette_len = match bi_bpp {
-        4 => 16usize,
-        8 => 256usize,
-        _ => 0usize,
-    };
-    let palette_len = if bi_clr_used == 0 {
-        default_palette_len
-    } else {
-        usize::try_from(bi_clr_used.min(256)).ok()?
-    };
-
-    let palette_bytes = palette_len.checked_mul(4)?;
-    let xor_offset = bi_size.checked_add(palette_bytes)?;
-    let palette = entry.get(bi_size..xor_offset)?;
-
-    let row_bits = width.checked_mul(usize::from(bi_bpp))?;
-    let xor_stride = row_bits.checked_add(31)?.checked_div(32)?.checked_mul(4)?;
-    let xor_bytes = xor_stride.checked_mul(height)?;
-    let and_offset = xor_offset.checked_add(xor_bytes)?;
-    let xor_data = entry.get(xor_offset..and_offset)?;
-
-    let and_stride = width.checked_add(31)?.checked_div(32)?.checked_mul(4)?;
-    let and_end = and_offset.checked_add(and_stride.checked_mul(height)?)?;
-    let and_data = entry.get(and_offset..and_end);
-
-    let has_32bpp_alpha = bi_bpp == 32
-        && (0..height).any(|y| {
-            let row = &xor_data[y * xor_stride..y * xor_stride + width * 4];
-            row.as_chunks::<4>().0.iter().any(|px| px[3] != 0)
-        });
-
-    let out_len = width.checked_mul(height)?.checked_mul(4)?;
-    let mut rgba = Vec::with_capacity(out_len);
-
-    for dst_y in 0..height {
-        let src_y = if top_down { dst_y } else { height - 1 - dst_y };
-        let row = &xor_data[src_y * xor_stride..(src_y + 1) * xor_stride];
-        for x in 0..width {
-            let transparent_by_mask = and_mask_is_transparent(and_data, and_stride, src_y, x);
-            let (r, g, b, a) = match bi_bpp {
-                32 => {
-                    let base = x * 4;
-                    let alpha = if has_32bpp_alpha {
-                        row[base + 3]
-                    } else if transparent_by_mask {
-                        0
-                    } else {
-                        255
-                    };
-                    (row[base + 2], row[base + 1], row[base], alpha)
-                }
-                24 => {
-                    let base = x * 3;
-                    let alpha = if transparent_by_mask { 0 } else { 255 };
-                    (row[base + 2], row[base + 1], row[base], alpha)
-                }
-                8 => {
-                    let idx = usize::from(*row.get(x)?) * 4;
-                    let p = palette.get(idx..idx + 4)?;
-                    let alpha = if transparent_by_mask { 0 } else { 255 };
-                    (p[2], p[1], p[0], alpha)
-                }
-                4 => {
-                    let byte = *row.get(x / 2)?;
-                    let nibble = if x % 2 == 0 { byte >> 4 } else { byte & 0x0F };
-                    let idx = usize::from(nibble) * 4;
-                    let p = palette.get(idx..idx + 4)?;
-                    let alpha = if transparent_by_mask { 0 } else { 255 };
-                    (p[2], p[1], p[0], alpha)
-                }
-                _ => return None,
-            };
-            rgba.extend_from_slice(&[r, g, b, a]);
-        }
-    }
-
-    Some((rgba, width_u32, height_u32))
-}
-
-/// Decodes the embedded official `controlcenter_MR.ico` into top-down RGBA8 pixels.
+/// Decodes the embedded official app logo PNG into top-down RGBA8 pixels.
 pub fn load_app_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
-    decode_ico_rgba(APP_LOGO_ICO)
+    decode_png_rgba(APP_LOGO_PNG)
 }
 
-/// Decodes the active performance profile's official tray icon (or fallback badge) into top-down RGBA8 pixels.
-#[cfg_attr(windows, allow(dead_code))]
+/// Decodes the active performance profile's official tray PNG icon (or fallback badge) into top-down RGBA8 pixels.
 pub fn load_tray_icon_rgba(profile: &str) -> (Vec<u8>, u32, u32) {
-    let primary_ico = match profile {
-        "turbo" => TRAY_TURBO_ICO,
-        "office" => TRAY_OFFICE_ICO,
-        _ => TRAY_BALANCED_ICO,
+    let primary_png = match profile {
+        "turbo" => TRAY_TURBO_PNG,
+        "office" => TRAY_OFFICE_PNG,
+        _ => TRAY_BALANCED_PNG,
     };
-    decode_ico_rgba(primary_ico)
-        .or_else(|| decode_ico_rgba(APP_LOGO_ICO))
+    decode_png_rgba(primary_png)
+        .or_else(|| decode_png_rgba(APP_LOGO_PNG))
         .unwrap_or_else(|| (super::tray::generate_tray_icon_rgba(profile), 32, 32))
 }
 
@@ -332,75 +158,62 @@ pub fn rgba_to_argb32_network_order(rgba: &[u8]) -> Vec<u8> {
     argb
 }
 
-#[cfg(windows)]
-mod win_icon {
-    use windows_sys::Win32::Foundation::TRUE;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR};
-
-    use super::extract_first_ico_entry;
-
-    /// Creates a native Win32 `HICON` handle from embedded `.ico` bytes.
-    /// Caller owns the returned handle (`isize`) or passes it directly to `tray_icon::Icon::from_handle`.
-    pub fn create_hicon_from_ico_bytes(ico: &[u8]) -> Result<isize, String> {
-        let entry = extract_first_ico_entry(ico)
-            .ok_or_else(|| "Invalid or empty embedded .ico resource".to_string())?;
-        let entry_len = u32::try_from(entry.len())
-            .map_err(|_| "Embedded .ico entry too large".to_string())?;
-
-        // SAFETY: `entry` points to `entry_len` readable bytes from a validated ICO directory entry.
-        let handle = unsafe {
-            CreateIconFromResourceEx(
-                entry.as_ptr(),
-                entry_len,
-                TRUE,
-                0x0003_0000,
-                0,
-                0,
-                LR_DEFAULTCOLOR,
-            )
-        };
-        if handle.is_null() {
-            return Err("CreateIconFromResourceEx returned null handle".to_string());
-        }
-        Ok(handle as isize)
-    }
-}
-
-#[cfg(windows)]
-pub use win_icon::create_hicon_from_ico_bytes;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_extract_first_ico_entry_embedded_assets() {
-        for (name, bytes) in [
-            ("app_logo", APP_LOGO_ICO),
-            ("office", TRAY_OFFICE_ICO),
-            ("balanced", TRAY_BALANCED_ICO),
-            ("turbo", TRAY_TURBO_ICO),
+    fn test_decode_png_rgba_all_embedded_assets() {
+        let (logo_rgba, logo_w, logo_h) =
+            decode_png_rgba(APP_LOGO_PNG).expect("APP_LOGO_PNG must decode");
+        assert_eq!((logo_w, logo_h), (256, 256));
+        assert_eq!(logo_rgba.len(), 256 * 256 * 4);
+        assert!(logo_rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+        for (name, bytes, expected_w, expected_h) in [
+            ("office", TRAY_OFFICE_PNG, 24, 24),
+            ("balanced", TRAY_BALANCED_PNG, 24, 21),
+            ("turbo", TRAY_TURBO_PNG, 24, 24),
         ] {
-            let entry = extract_first_ico_entry(bytes)
-                .unwrap_or_else(|| panic!("Embedded ICO '{name}' failed directory validation"));
-            assert!(!entry.is_empty(), "ICO '{name}' entry must not be empty");
+            let (rgba, w, h) = decode_png_rgba(bytes)
+                .unwrap_or_else(|| panic!("Tray PNG '{name}' must decode cleanly"));
+            assert_eq!((w, h), (expected_w, expected_h), "Dimension mismatch for {name}");
+            assert_eq!(rgba.len(), usize::try_from(w * h * 4).unwrap());
+            assert!(
+                rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+                "Tray PNG '{name}' must contain visible pixels"
+            );
+            if name == "turbo" {
+                assert!(
+                    rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0),
+                    "Tray PNG '{name}' must preserve transparent background"
+                );
+            }
         }
 
-        // Reject truncated / wrong-type headers
-        assert!(extract_first_ico_entry(&[0u8; 10]).is_none());
-        let mut bad_bounds = vec![0u8; 22];
-        bad_bounds[2] = 1; // icon type
-        bad_bounds[4] = 1; // count = 1
-        bad_bounds[14] = 100; // size = 100 > len
-        bad_bounds[18] = 22;
-        assert!(extract_first_ico_entry(&bad_bounds).is_none());
+        // Malformed / truncated PNG bytes must return None without panicking.
+        assert!(decode_png_rgba(&[0u8; 8]).is_none());
     }
 
     #[test]
-    fn test_bgra_to_rgba_in_place() {
-        let mut buf = vec![0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80];
-        bgra_to_rgba_in_place(&mut buf);
-        assert_eq!(buf, vec![0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0x80]);
+    fn test_load_tray_icon_rgba_and_argb32_conversion() {
+        let (office_rgba, ow, oh) = load_tray_icon_rgba("office");
+        assert_eq!((ow, oh), (24, 24));
+        assert_eq!(office_rgba.len(), 24 * 24 * 4);
+
+        let (bal_rgba, bw, bh) = load_tray_icon_rgba("balanced");
+        assert_eq!((bw, bh), (24, 21));
+        assert_eq!(bal_rgba.len(), 24 * 21 * 4);
+
+        let (turbo_rgba, tw, th) = load_tray_icon_rgba("turbo");
+        assert_eq!((tw, th), (24, 24));
+        assert_eq!(turbo_rgba.len(), 24 * 24 * 4);
+
+        let sample_rgba = [0x11u8, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80];
+        assert_eq!(
+            rgba_to_argb32_network_order(&sample_rgba),
+            vec![0xFF, 0x11, 0x22, 0x33, 0x80, 0xAA, 0xBB, 0xCC]
+        );
     }
 
     #[test]
@@ -428,128 +241,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_decode_ico_rgba_all_embedded_assets() {
-        let (logo_rgba, logo_w, logo_h) =
-            decode_ico_rgba(APP_LOGO_ICO).expect("APP_LOGO_ICO PNG entry must decode");
-        assert_eq!((logo_w, logo_h), (256, 256));
-        assert_eq!(logo_rgba.len(), 256 * 256 * 4);
-        assert!(logo_rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
-
-        for (name, bytes, expected_w, expected_h) in [
-            ("office", TRAY_OFFICE_ICO, 24, 24),
-            ("balanced", TRAY_BALANCED_ICO, 24, 21),
-            ("turbo", TRAY_TURBO_ICO, 24, 24),
-        ] {
-            let (rgba, w, h) = decode_ico_rgba(bytes)
-                .unwrap_or_else(|| panic!("Tray ICO '{name}' must decode cross-platform"));
-            assert_eq!((w, h), (expected_w, expected_h), "Dimension mismatch for {name}");
-            assert_eq!(rgba.len(), usize::try_from(w * h * 4).unwrap());
-            assert!(
-                rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
-                "Tray ICO '{name}' must contain visible pixels"
-            );
-            if name == "turbo" {
-                assert!(
-                    rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0),
-                    "Tray ICO '{name}' must preserve transparent background via AND/alpha mask"
-                );
-            }
-        }
-
-        // Malformed / truncated DIB bounds must return None without panicking.
-        assert!(decode_ico_rgba(&[0u8; 8]).is_none());
-        let mut fake_dib_ico = vec![0u8; 22 + 40];
-        fake_dib_ico[2] = 1;
-        fake_dib_ico[4] = 1;
-        fake_dib_ico[14..18].copy_from_slice(&40u32.to_le_bytes());
-        fake_dib_ico[18..22].copy_from_slice(&22u32.to_le_bytes());
-        fake_dib_ico[22..26].copy_from_slice(&40u32.to_le_bytes()); // biSize
-        fake_dib_ico[26..30].copy_from_slice(&1000i32.to_le_bytes()); // biWidth
-        fake_dib_ico[30..34].copy_from_slice(&2000i32.to_le_bytes()); // biHeight
-        fake_dib_ico[36..38].copy_from_slice(&32u16.to_le_bytes()); // 32bpp
-        assert!(decode_ico_rgba(&fake_dib_ico).is_none());
-    }
-
-    #[test]
-    fn test_load_tray_icon_rgba_and_argb32_conversion() {
-        let (office_rgba, ow, oh) = load_tray_icon_rgba("office");
-        assert_eq!((ow, oh), (24, 24));
-        assert_eq!(office_rgba.len(), 24 * 24 * 4);
-
-        let (bal_rgba, bw, bh) = load_tray_icon_rgba("balanced");
-        assert_eq!((bw, bh), (24, 21));
-        assert_eq!(bal_rgba.len(), 24 * 21 * 4);
-
-        let (turbo_rgba, tw, th) = load_tray_icon_rgba("turbo");
-        assert_eq!((tw, th), (24, 24));
-        assert_eq!(turbo_rgba.len(), 24 * 24 * 4);
-
-        let sample_rgba = [0x11u8, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80];
-        assert_eq!(
-            rgba_to_argb32_network_order(&sample_rgba),
-            vec![0xFF, 0x11, 0x22, 0x33, 0x80, 0xAA, 0xBB, 0xCC]
-        );
-    }
-
-    #[test]
-    fn test_decode_ico_rgba_4bpp_and_mask_transparency() {
-        // Construct a valid 2x1 4bpp ICO where pixel (0,0) is opaque palette[1]=red and (1,0) is masked transparent.
-        let mut ico = Vec::new();
-        // ICONDIR (6B) + ICONDIRENTRY (16B)
-        ico.extend_from_slice(&0u16.to_le_bytes());
-        ico.extend_from_slice(&1u16.to_le_bytes());
-        ico.extend_from_slice(&1u16.to_le_bytes());
-        ico.extend_from_slice(&[2, 1, 16, 0]);
-        ico.extend_from_slice(&1u16.to_le_bytes());
-        ico.extend_from_slice(&4u16.to_le_bytes());
-        let entry_size = (40 + 16 * 4 + 4 + 4) as u32;
-        ico.extend_from_slice(&entry_size.to_le_bytes());
-        ico.extend_from_slice(&22u32.to_le_bytes());
-        // BITMAPINFOHEADER (40B), height = 2 * 1 = 2
-        ico.extend_from_slice(&40u32.to_le_bytes());
-        ico.extend_from_slice(&2i32.to_le_bytes());
-        ico.extend_from_slice(&2i32.to_le_bytes());
-        ico.extend_from_slice(&1u16.to_le_bytes());
-        ico.extend_from_slice(&4u16.to_le_bytes());
-        ico.extend_from_slice(&[0u8; 24]);
-        // Palette: index 0 = black BGRA, index 1 = red BGRA [0, 0, 255, 0], rest 0
-        ico.extend_from_slice(&[0u8; 4]);
-        ico.extend_from_slice(&[0, 0, 255, 0]);
-        ico.extend_from_slice(&[0u8; 14 * 4]);
-        // XOR row (4B padded): nibble 1, 0 -> 0x10, 0, 0, 0
-        ico.extend_from_slice(&[0x10, 0, 0, 0]);
-        // AND row (4B padded): pixel 0 -> bit 7 = 0 (opaque), pixel 1 -> bit 6 = 1 (transparent) => 0x40
-        ico.extend_from_slice(&[0x40, 0, 0, 0]);
-
-        let (rgba, w, h) = decode_ico_rgba(&ico).expect("4bpp synthetic ICO must decode");
-        assert_eq!((w, h), (2, 1));
-        assert_eq!(rgba, vec![255, 0, 0, 255, 0, 0, 0, 0]);
-    }
-
     #[cfg(windows)]
     #[test]
-    fn test_load_app_logo_and_tray_hicons_on_windows() {
-        let (rgba, w, h) = load_app_logo_rgba().expect("controlcenter_MR.ico must decode");
-        assert_eq!(w, 256);
-        assert_eq!(h, 256);
-        assert_eq!(rgba.len(), 256 * 256 * 4);
-        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
-
-        for (name, bytes) in [
-            ("office", TRAY_OFFICE_ICO),
-            ("balanced", TRAY_BALANCED_ICO),
-            ("turbo", TRAY_TURBO_ICO),
-        ] {
-            let hicon = create_hicon_from_ico_bytes(bytes)
-                .unwrap_or_else(|e| panic!("Failed to create HICON for {name}: {e}"));
-            assert_ne!(hicon, 0);
-            // SAFETY: Cleaning up the temporary test HICON created by `create_hicon_from_ico_bytes`.
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(
-                    hicon as windows_sys::Win32::UI::WindowsAndMessaging::HICON,
-                );
-            }
+    fn test_tray_icon_from_rgba_builds_on_windows() {
+        for profile in ["office", "balanced", "turbo"] {
+            let (rgba, width, height) = load_tray_icon_rgba(profile);
+            let icon = tray_icon::Icon::from_rgba(rgba, width, height)
+                .unwrap_or_else(|e| panic!("Failed to build Windows tray_icon for {profile}: {e}"));
+            drop(icon);
         }
     }
 }

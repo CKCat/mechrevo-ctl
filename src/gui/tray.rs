@@ -414,7 +414,7 @@ mod win_tray {
 
     use super::{
         apply_tray_menu_selection, decide_win_quit_wake_action, decide_win_toggle_visibility,
-        format_tray_tooltip, generate_tray_icon_rgba, hide_hwnd_to_tray, map_tray_menu_id,
+        format_tray_tooltip, hide_hwnd_to_tray, map_tray_menu_id,
         should_request_tray_repaint, IpcAction, MechrevoTray, TrayCommand, WinQuitWakeAction,
     };
     use crate::gui::icons;
@@ -517,19 +517,9 @@ mod win_tray {
     }
 
     fn build_icon(profile: &str) -> Result<Icon, String> {
-        let primary_ico = match profile {
-            "turbo" => icons::TRAY_TURBO_ICO,
-            "office" => icons::TRAY_OFFICE_ICO,
-            _ => icons::TRAY_BALANCED_ICO,
-        };
-        if let Ok(handle) = icons::create_hicon_from_ico_bytes(primary_ico) {
-            return Ok(Icon::from_handle(handle));
-        }
-        if let Ok(handle) = icons::create_hicon_from_ico_bytes(icons::APP_LOGO_ICO) {
-            return Ok(Icon::from_handle(handle));
-        }
-        let rgba = generate_tray_icon_rgba(profile);
-        Icon::from_rgba(rgba, 32, 32).map_err(|e| format!("Failed to build tray icon: {e}"))
+        let (rgba, width, height) = icons::load_tray_icon_rgba(profile);
+        Icon::from_rgba(rgba, width, height)
+            .map_err(|e| format!("Failed to build tray icon: {e}"))
     }
 
     fn sync_tray_ui(

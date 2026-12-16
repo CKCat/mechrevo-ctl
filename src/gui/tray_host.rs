@@ -49,9 +49,7 @@ mod win_host {
         NamedEventWatcher, SingleInstanceGuard, DEFAULT_COLOR_SYNC_EVENT_NAME,
         DEFAULT_PANEL_ACTIVATE_EVENT_NAME, DEFAULT_PANEL_CLOSE_EVENT_NAME, DEFAULT_QUIT_EVENT_NAME,
     };
-    use crate::gui::tray::{
-        format_tray_tooltip, generate_tray_icon_rgba, map_tray_menu_id, TrayCommand,
-    };
+    use crate::gui::tray::{format_tray_tooltip, map_tray_menu_id, TrayCommand};
     use crate::gui::worker::{fetch_system_info, send_ipc_payload};
     use crate::gui::MAIN_WINDOW_TITLE;
 
@@ -125,19 +123,9 @@ mod win_host {
     }
 
     fn build_icon(profile: &str) -> Result<Icon, String> {
-        let primary_ico = match profile {
-            "turbo" => icons::TRAY_TURBO_ICO,
-            "office" => icons::TRAY_OFFICE_ICO,
-            _ => icons::TRAY_BALANCED_ICO,
-        };
-        if let Ok(handle) = icons::create_hicon_from_ico_bytes(primary_ico) {
-            return Ok(Icon::from_handle(handle));
-        }
-        if let Ok(handle) = icons::create_hicon_from_ico_bytes(icons::APP_LOGO_ICO) {
-            return Ok(Icon::from_handle(handle));
-        }
-        let rgba = generate_tray_icon_rgba(profile);
-        Icon::from_rgba(rgba, 32, 32).map_err(|e| format!("Failed to build tray icon: {e}"))
+        let (rgba, width, height) = icons::load_tray_icon_rgba(profile);
+        Icon::from_rgba(rgba, width, height)
+            .map_err(|e| format!("Failed to build tray icon: {e}"))
     }
 
     fn sync_host_tray_ui(
