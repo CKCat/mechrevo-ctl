@@ -22,6 +22,7 @@ fn render_profile_card(
     meta: &ProfileCardMeta,
     is_active: bool,
 ) -> bool {
+    let p = theme::of(ui);
     let col_w = ui.available_width();
     let card_id = ui.make_persistent_id(("profile_card", meta.slug));
     let mut hovered = false;
@@ -34,16 +35,16 @@ fn render_profile_card(
     let bg = if is_active {
         meta.active_bg
     } else if hovered {
-        theme::BTN_HOVERED_BG
+        p.btn_hovered_bg
     } else {
-        theme::BG_CARD_SUBTLE
+        p.bg_card_subtle
     };
     let stroke = if is_active {
         Stroke::new(1.5_f32, meta.accent)
     } else if hovered {
-        Stroke::new(1.0_f32, theme::BORDER_CONTROL)
+        Stroke::new(1.0_f32, p.border_control)
     } else {
-        Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+        Stroke::new(1.0_f32, p.border_subtle)
     };
 
     let card = egui::Frame::none()
@@ -61,7 +62,7 @@ fn render_profile_card(
                             .color(if is_active {
                                 meta.accent
                             } else {
-                                theme::TEXT_PRIMARY
+                                p.text_primary
                             })
                             .strong()
                             .size(14.0),
@@ -74,14 +75,14 @@ fn render_profile_card(
                             ui,
                             "当前",
                             meta.accent,
-                            theme::TEXT_ON_ACCENT,
+                            p.text_on_accent,
                             Some(("prof_chk", icons::SVG_CHECK)),
                         );
                     } else {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(meta.shortcut)
-                                    .color(theme::TEXT_MUTED)
+                                    .color(p.text_muted)
                                     .monospace()
                                     .size(11.0),
                             )
@@ -94,7 +95,7 @@ fn render_profile_card(
             ui.add(
                 egui::Label::new(
                     RichText::new(meta.summary)
-                        .color(theme::TEXT_SECONDARY)
+                        .color(p.text_secondary)
                         .size(11.5),
                 )
                 .wrap(true)
@@ -119,7 +120,7 @@ fn render_profile_card(
         ui.painter().rect_stroke(
             rect.expand(1.5),
             theme::ROUNDING_CARD,
-            Stroke::new(1.5_f32, theme::ACCENT_TEXT),
+            Stroke::new(1.5_f32, p.accent_text),
         );
     }
     if interact.hovered() && !is_active {
@@ -133,30 +134,31 @@ pub fn render_profile_section(
     current_profile: &str,
     action_tx: &Sender<IpcAction>,
 ) {
+    let p = theme::of(ui);
     let cards = [
         ProfileCardMeta {
             slug: "turbo",
             title: "狂暴满血",
             shortcut: "[1]",
             summary: "全力释放处理器与显卡功耗上限，适合 3A 游戏与渲染场景。",
-            accent: theme::ACCENT_ORANGE,
-            active_bg: Color32::from_rgb(38, 30, 22),
+            accent: p.accent_orange,
+            active_bg: p.turbo_tint_bg,
         },
         ProfileCardMeta {
             slug: "balanced",
             title: "日常平衡",
             shortcut: "[2]",
             summary: "动态平衡性能、温控与风扇噪音，兼顾日常开发与轻度娱乐。",
-            accent: theme::ACCENT_CYAN,
-            active_bg: Color32::from_rgb(20, 36, 38),
+            accent: p.accent_cyan,
+            active_bg: p.balanced_tint_bg,
         },
         ProfileCardMeta {
             slug: "office",
             title: "办公静音",
             shortcut: "[3]",
             summary: "降低功耗并促使独显深度休眠，优先保障续航与低噪体验。",
-            accent: theme::ACCENT_GREEN,
-            active_bg: Color32::from_rgb(18, 36, 30),
+            accent: p.accent_green,
+            active_bg: p.office_tint_bg,
         },
     ];
 
@@ -164,9 +166,10 @@ pub fn render_profile_section(
         ui,
         "性能模式",
         |ui| {
+            let p = theme::of(ui);
             ui.label(
                 RichText::new("点击卡片或按数字键 1-3 切换")
-                    .color(theme::TEXT_MUTED)
+                    .color(p.text_muted)
                     .size(11.0),
             );
         },

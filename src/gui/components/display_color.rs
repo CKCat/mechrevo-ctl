@@ -50,6 +50,7 @@ fn render_enhancement_card(
         ui,
         "显示色彩增强",
         |ui| {
+            let p = theme::of(ui);
             if render_secondary_button(ui, "恢复默认").clicked() {
                 reset_clicked = true;
             }
@@ -60,17 +61,18 @@ fn render_enhancement_card(
             ui.add_space(6.0);
             ui.label(
                 RichText::new("启用增强")
-                    .color(theme::TEXT_SECONDARY)
+                    .color(p.text_secondary)
                     .size(12.0),
             );
         },
         |ui| {
+            let p = theme::of(ui);
             // Preset chips
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 ui.label(
                     RichText::new("场景预设")
-                        .color(theme::TEXT_SECONDARY)
+                        .color(p.text_secondary)
                         .size(12.0),
                 );
                 for preset in [
@@ -84,7 +86,7 @@ fn render_enhancement_card(
                         ui,
                         preset.display_zh(),
                         settings.preset == preset,
-                        theme::ACCENT_CYAN,
+                        p.accent_cyan,
                     ) {
                         settings.apply_preset(preset);
                         dirty = true;
@@ -94,8 +96,8 @@ fn render_enhancement_card(
                     icons::render_badge(
                         ui,
                         "自定义",
-                        Color32::from_rgb(20, 44, 46),
-                        theme::ACCENT_TEXT,
+                        p.accent_tint_bg,
+                        p.accent_text,
                         None,
                     );
                 }
@@ -171,7 +173,7 @@ fn render_enhancement_card(
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new("实时调节屏幕色温、伽马与饱和度，不修改磁盘校色文件。")
-                            .color(theme::TEXT_MUTED)
+                            .color(p.text_muted)
                             .size(11.0),
                     )
                     .on_hover_text("底层通过 16-bit Gamma LUT 与 DWM 色彩矩阵实时生效。");
@@ -207,13 +209,14 @@ fn labeled_int_slider(
     suffix: &str,
     slider_width: f32,
 ) -> bool {
+    let p = theme::of(ui);
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.add_sized(
             [68.0, 20.0],
             egui::Label::new(
                 RichText::new(label)
-                    .color(theme::TEXT_SECONDARY)
+                    .color(p.text_secondary)
                     .size(12.0),
             ),
         );
@@ -240,13 +243,14 @@ fn labeled_u32_slider(
     suffix: &str,
     slider_width: f32,
 ) -> bool {
+    let p = theme::of(ui);
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.add_sized(
             [68.0, 20.0],
             egui::Label::new(
                 RichText::new(label)
-                    .color(theme::TEXT_SECONDARY)
+                    .color(p.text_secondary)
                     .size(12.0),
             ),
         );
@@ -266,13 +270,14 @@ fn labeled_u32_slider(
 }
 
 fn labeled_gamma_slider(ui: &mut egui::Ui, gamma: &mut f32, slider_width: f32) -> bool {
+    let p = theme::of(ui);
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.add_sized(
             [68.0, 20.0],
             egui::Label::new(
                 RichText::new("伽马")
-                    .color(theme::TEXT_SECONDARY)
+                    .color(p.text_secondary)
                     .size(12.0),
             ),
         );
@@ -369,7 +374,7 @@ fn render_color_preview_bar(ui: &mut egui::Ui, settings: &DisplayColorSettings) 
     painter.rect_stroke(
         rect,
         theme::ROUNDING_CONTROL,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+        Stroke::new(1.0_f32, theme::of(ui).spectrum_border),
     );
 }
 
@@ -384,17 +389,19 @@ fn render_icc_card(
         ui,
         "屏幕 ICC 校色",
         |ui| {
+            let p = theme::of(ui);
             let (badge, bg, fg) = match active_icc {
-                Some(name) => (name, theme::ACCENT_CYAN, theme::TEXT_ON_ACCENT),
-                None => ("系统默认", theme::BTN_INACTIVE_BG, theme::TEXT_SECONDARY),
+                Some(name) => (name, p.accent_cyan, p.text_on_accent),
+                None => ("系统默认", p.btn_inactive_bg, p.text_secondary),
             };
             icons::render_badge(ui, badge, bg, fg, None);
         },
         |ui| {
+            let p = theme::of(ui);
             if icc_profiles.is_empty() {
                 ui.label(
-                    RichText::new("未在默认备份目录或 Windows 颜色库中发现非空 .icm / .icc 文件。")
-                        .color(theme::TEXT_MUTED)
+                    RichText::new("未在软件安装目录 (icc) 或 Windows 颜色库中发现非空 .icm / .icc 文件。")
+                        .color(p.text_muted)
                         .size(11.5),
                 );
                 return;
@@ -408,7 +415,7 @@ fn render_icc_card(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("配置文件")
-                        .color(theme::TEXT_SECONDARY)
+                        .color(p.text_secondary)
                         .size(12.0),
                 );
                 egui::ComboBox::from_id_source("icc_profile_selector")
@@ -441,7 +448,7 @@ fn render_icc_card(
             ui.add(
                 egui::Label::new(
                     RichText::new(format!("来源路径: {}", selected.path))
-                        .color(theme::TEXT_MUTED)
+                        .color(p.text_muted)
                         .size(11.0),
                 )
                 .truncate(true),

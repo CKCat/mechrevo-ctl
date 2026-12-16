@@ -13,17 +13,18 @@ pub fn render_keyboard_row(
     custom_br: &mut u32,
     action_tx: &Sender<IpcAction>,
 ) {
+    let p = theme::of(ui);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("键盘背光亮度")
-                .color(theme::TEXT_PRIMARY)
+                .color(p.text_primary)
                 .strong()
                 .size(12.5),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("当前 {current_br}%"))
-                    .color(theme::TEXT_SECONDARY)
+                    .color(p.text_secondary)
                     .monospace()
                     .size(11.5),
             );
@@ -61,7 +62,7 @@ pub fn render_keyboard_row(
                         100 => current_br > 85,
                         _ => false,
                     };
-                    if render_pill_button(ui, label, is_active, theme::ACCENT_CYAN) {
+                    if render_pill_button(ui, label, is_active, p.accent_cyan) {
                         *custom_br = val;
                         let _ = action_tx.send(IpcAction::SetKeyboard(val));
                     }

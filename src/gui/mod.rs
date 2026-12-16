@@ -153,6 +153,7 @@ fn run_eframe_panel(
         depth_buffer: 0,
         stencil_buffer: 0,
         multisampling: 0,
+        follow_system_theme: true,
         ..Default::default()
     };
 

@@ -232,6 +232,26 @@ pub struct IccProfileEntry {
     pub size_bytes: u64,
 }
 
+/// Builds the Windows ICC profile search directory list in priority order:
+/// install-dir `icc` first, Windows Color store second, legacy `oem_backup` and OEM dir last.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_icc_search_dirs(
+    exe_dir: Option<&Path>,
+    program_data: &Path,
+    sys_root: &Path,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("icc"));
+    }
+    candidates.push(sys_root.join("System32").join("spool").join("drivers").join("color"));
+    candidates.push(program_data.join("mechrevo").join("oem_backup").join("ICCProfile"));
+    candidates.push(PathBuf::from(
+        r"C:\Program Files\OEM\机械革命电竞控制台\UniwillService\MyControlCenter\ICCProfile",
+    ));
+    candidates
+}
+
 /// Scans candidate directories in priority order for non-empty `.icm`/`.icc` files,
 /// deduplicating by case-insensitive filename so higher-priority directories win.
 // Tested cross-platform on Linux (`mod tests`) even though production callers live under `#[cfg(windows)]`.
@@ -519,32 +539,23 @@ mod win_color {
         }
     }
 
-    /// Enumerates non-empty `.icm`/`.icc` files from OEM backup, bundled `icc` directory,
-    /// OEM install directory, and Windows Color store.
+    /// Enumerates non-empty `.icm`/`.icc` files prioritizing `<exe_dir>\icc` first.
     pub fn discover_icc_profiles() -> Vec<IccProfileEntry> {
-        let mut candidates = Vec::new();
-
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
         let program_data = std::env::var_os("ProgramData")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        candidates.push(program_data.join("mechrevo").join("oem_backup").join("ICCProfile"));
-
-        if let Some(exe_icc) = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("icc")))
-        {
-            candidates.push(exe_icc);
-        }
-
-        candidates.push(PathBuf::from(
-            r"C:\Program Files\OEM\机械革命电竞控制台\UniwillService\MyControlCenter\ICCProfile",
-        ));
-
         let sys_root = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        candidates.push(sys_root.join("System32").join("spool").join("drivers").join("color"));
 
+        let candidates = super::windows_icc_search_dirs(
+            exe_dir.as_deref(),
+            &program_data,
+            &sys_root,
+        );
         super::discover_icc_profiles_in_dirs(&candidates)
     }
 
@@ -936,5 +947,36 @@ mod tests {
             .expect("Lower-priority unique .icc profile should be present");
         assert_eq!(PathBuf::from(&second.path), extra_icc);
         assert_eq!(second.size_bytes, b"extra-icc-data".len() as u64);
+    }
+
+    #[test]
+    fn test_windows_icc_search_dirs_prioritizes_install_dir() {
+        let install_dir = Path::new(r"C:\Program Files\MechrevoCtl");
+        let program_data = Path::new(r"C:\ProgramData");
+        let sys_root = Path::new(r"C:\Windows");
+        let dirs = windows_icc_search_dirs(Some(install_dir), program_data, sys_root);
+        assert_eq!(
+            dirs.first().map(PathBuf::as_path),
+            Some(Path::new(r"C:\Program Files\MechrevoCtl\icc")),
+            "Install-dir icc folder must take highest priority: {dirs:?}"
+        );
+
+        let dir = tempdir().unwrap();
+        let fake_exe = dir.path().join("install");
+        let fake_pd = dir.path().join("programdata");
+        let fake_sys = dir.path().join("windows");
+        let exe_icc = fake_exe.join("icc");
+        let backup_icc = fake_pd.join("mechrevo").join("oem_backup").join("ICCProfile");
+        std::fs::create_dir_all(&exe_icc).unwrap();
+        std::fs::create_dir_all(&backup_icc).unwrap();
+
+        let expected = exe_icc.join("TMA2031_B025AA6B68A9.icm");
+        std::fs::write(&expected, b"install-dir-icm").unwrap();
+        std::fs::write(backup_icc.join("TMA2031_B025AA6B68A9.icm"), b"backup-icm").unwrap();
+
+        let search_dirs = windows_icc_search_dirs(Some(&fake_exe), &fake_pd, &fake_sys);
+        let found = discover_icc_profiles_in_dirs(&search_dirs);
+        assert_eq!(found.len(), 1);
+        assert_eq!(PathBuf::from(&found[0].path), expected);
     }
 }

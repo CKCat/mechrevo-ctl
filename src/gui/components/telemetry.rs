@@ -7,24 +7,36 @@ use crate::gui::components::render_section_surface;
 use crate::gui::icons;
 use crate::gui::theme;
 
-/// Classifies CPU temperature into localized status and alert color.
-pub fn classify_cpu_temp(temp: Option<i32>) -> (String, Color32) {
+/// Classifies CPU temperature into localized status and alert color for the given palette.
+pub fn classify_cpu_temp_for(temp: Option<i32>, p: &theme::ThemePalette) -> (String, Color32) {
     match temp {
-        Some(t) if t >= 80 => (format!("{}°C (高温)", t), theme::ACCENT_RED),
-        Some(t) if t >= 65 => (format!("{}°C (温热)", t), theme::ACCENT_ORANGE),
-        Some(t) => (format!("{}°C (正常)", t), theme::ACCENT_CYAN),
-        None => ("--°C".to_string(), theme::TEXT_MUTED),
+        Some(t) if t >= 80 => (format!("{}°C (高温)", t), p.accent_red),
+        Some(t) if t >= 65 => (format!("{}°C (温热)", t), p.accent_orange),
+        Some(t) => (format!("{}°C (正常)", t), p.accent_cyan),
+        None => ("--°C".to_string(), p.text_muted),
     }
 }
 
-/// Classifies GPU temperature into localized status and alert color.
-pub fn classify_gpu_temp(temp: Option<i32>) -> (String, Color32) {
+/// Classifies GPU temperature into localized status and alert color for the given palette.
+pub fn classify_gpu_temp_for(temp: Option<i32>, p: &theme::ThemePalette) -> (String, Color32) {
     match temp {
-        Some(t) if t >= 80 => (format!("{}°C (高温)", t), theme::ACCENT_RED),
-        Some(t) if t >= 65 => (format!("{}°C (温热)", t), theme::ACCENT_ORANGE),
-        Some(t) => (format!("{}°C (清凉)", t), theme::ACCENT_CYAN),
-        None => ("--°C".to_string(), theme::TEXT_MUTED),
+        Some(t) if t >= 80 => (format!("{}°C (高温)", t), p.accent_red),
+        Some(t) if t >= 65 => (format!("{}°C (温热)", t), p.accent_orange),
+        Some(t) => (format!("{}°C (清凉)", t), p.accent_cyan),
+        None => ("--°C".to_string(), p.text_muted),
     }
+}
+
+/// Classifies CPU temperature into localized status and alert color (dark palette default).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn classify_cpu_temp(temp: Option<i32>) -> (String, Color32) {
+    classify_cpu_temp_for(temp, &theme::DARK_PALETTE)
+}
+
+/// Classifies GPU temperature into localized status and alert color (dark palette default).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn classify_gpu_temp(temp: Option<i32>) -> (String, Color32) {
+    classify_gpu_temp_for(temp, &theme::DARK_PALETTE)
 }
 
 /// Formats CPU PL1/PL2 power limit telemetry. Avoids misleading 0W when readings are unavailable.
@@ -76,6 +88,7 @@ pub fn render_telemetry_section(
         ui,
         "实时硬件仪表",
         |ui| {
+            let p = theme::of(ui);
             if let Some(info) = info_opt {
                 let mode_text = match info.active_profile.as_str() {
                     "turbo" => "狂暴满血",
@@ -84,29 +97,30 @@ pub fn render_telemetry_section(
                 };
                 ui.label(
                     RichText::new(format!("当前模式: {mode_text}"))
-                        .color(theme::TEXT_MUTED)
+                        .color(p.text_muted)
                         .size(11.0),
                 );
             }
         },
         |ui| {
+            let p = theme::of(ui);
             ui.columns(3, |columns| {
                 // 1. CPU Tile
                 egui::Frame::none()
-                    .fill(theme::BG_CARD_SUBTLE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .fill(p.bg_card_subtle)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .rounding(theme::ROUNDING_CARD)
                     .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                     .show(&mut columns[0], |ui| {
                         ui.set_width((ui.available_width()).max(100.0));
                         ui.set_min_height(86.0);
                         ui.horizontal(|ui| {
-                            icons::render_svg(ui, "cpu_tile", icons::SVG_CPU, Vec2::splat(13.0), theme::TEXT_MUTED);
-                            ui.label(RichText::new("处理器 (CPU)").color(theme::TEXT_MUTED).size(11.0));
+                            icons::render_svg(ui, "cpu_tile", icons::SVG_CPU, Vec2::splat(13.0), p.text_muted);
+                            ui.label(RichText::new("处理器 (CPU)").color(p.text_muted).size(11.0));
                         });
                         ui.add_space(4.0);
                         if let Some(info) = info_opt {
-                            let (_, temp_color) = classify_cpu_temp(info.cpu_temp_c);
+                            let (_, temp_color) = classify_cpu_temp_for(info.cpu_temp_c, p);
                             let temp_num = info
                                 .cpu_temp_c
                                 .map(|t| format!("{t}°C"))
@@ -130,21 +144,21 @@ pub fn render_telemetry_section(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!("{pl_str} · {epp}"))
-                                        .color(theme::TEXT_SECONDARY)
+                                        .color(p.text_secondary)
                                         .monospace()
                                         .size(11.0),
                                 )
                                 .truncate(true),
                             );
                         } else {
-                            ui.label(RichText::new("读取中...").color(theme::TEXT_MUTED).size(13.0));
+                            ui.label(RichText::new("读取中...").color(p.text_muted).size(13.0));
                         }
                     });
 
                 // 2. GPU Tile
                 egui::Frame::none()
-                    .fill(theme::BG_CARD_SUBTLE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .fill(p.bg_card_subtle)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .rounding(theme::ROUNDING_CARD)
                     .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                     .show(&mut columns[1], |ui| {
@@ -154,11 +168,11 @@ pub fn render_telemetry_section(
                             .and_then(|i| i.gpu_name.as_deref())
                             .unwrap_or("独立显卡");
                         ui.horizontal(|ui| {
-                            icons::render_svg(ui, "gpu_tile", icons::SVG_GPU, Vec2::splat(13.0), theme::TEXT_MUTED);
+                            icons::render_svg(ui, "gpu_tile", icons::SVG_GPU, Vec2::splat(13.0), p.text_muted);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(gpu_title)
-                                        .color(theme::TEXT_MUTED)
+                                        .color(p.text_muted)
                                         .size(11.0),
                                 )
                                 .truncate(true),
@@ -169,10 +183,10 @@ pub fn render_telemetry_section(
                         if let Some(info) = info_opt {
                             if info.gpu_d3cold {
                                 ui.horizontal(|ui| {
-                                    icons::render_status_dot(ui, theme::ACCENT_GREEN, 3.0);
+                                    icons::render_status_dot(ui, p.accent_green, 3.0);
                                     ui.label(
                                         RichText::new("0W 休眠")
-                                            .color(theme::ACCENT_GREEN)
+                                            .color(p.accent_green)
                                             .monospace()
                                             .strong()
                                             .size(21.0),
@@ -181,11 +195,11 @@ pub fn render_telemetry_section(
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new("PCIe RTD3 深度断电待机")
-                                        .color(theme::TEXT_SECONDARY)
+                                        .color(p.text_secondary)
                                         .size(11.0),
                                 );
                             } else {
-                                let (_, temp_color) = classify_gpu_temp(info.gpu_temp_c);
+                                let (_, temp_color) = classify_gpu_temp_for(info.gpu_temp_c, p);
                                 let temp_num = info
                                     .gpu_temp_c
                                     .map(|t| format!("{t}°C"))
@@ -207,28 +221,28 @@ pub fn render_telemetry_section(
                                 let p_str = format_gpu_power(info.gpu_power_w);
                                 ui.label(
                                     RichText::new(p_str)
-                                        .color(theme::TEXT_SECONDARY)
+                                        .color(p.text_secondary)
                                         .monospace()
                                         .size(11.0),
                                 );
                             }
                         } else {
-                            ui.label(RichText::new("读取中...").color(theme::TEXT_MUTED).size(13.0));
+                            ui.label(RichText::new("读取中...").color(p.text_muted).size(13.0));
                         }
                     });
 
                 // 3. Fans & Power Tile
                 egui::Frame::none()
-                    .fill(theme::BG_CARD_SUBTLE)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .fill(p.bg_card_subtle)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .rounding(theme::ROUNDING_CARD)
                     .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                     .show(&mut columns[2], |ui| {
                         ui.set_width((ui.available_width()).max(100.0));
                         ui.set_min_height(86.0);
                         ui.horizontal(|ui| {
-                            icons::render_svg(ui, "fan_tile", icons::SVG_FAN, Vec2::splat(13.0), theme::TEXT_MUTED);
-                            ui.label(RichText::new("散热与供电").color(theme::TEXT_MUTED).size(11.0));
+                            icons::render_svg(ui, "fan_tile", icons::SVG_FAN, Vec2::splat(13.0), p.text_muted);
+                            ui.label(RichText::new("散热与供电").color(p.text_muted).size(11.0));
                         });
                         ui.add_space(4.0);
                         if let Some(info) = info_opt {
@@ -241,9 +255,9 @@ pub fn render_telemetry_section(
                                 _ => "自动".to_string(),
                             };
                             let rpm_color = if is_boost {
-                                theme::ACCENT_ORANGE
+                                p.accent_orange
                             } else {
-                                theme::ACCENT_TEXT
+                                p.accent_text
                             };
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -254,28 +268,28 @@ pub fn render_telemetry_section(
                                         .size(21.0),
                                 );
                                 if info.fan1_rpm.is_some() || info.fan2_rpm.is_some() {
-                                    ui.label(RichText::new("RPM").color(theme::TEXT_MUTED).size(11.0));
+                                    ui.label(RichText::new("RPM").color(p.text_muted).size(11.0));
                                 }
                             });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 let (dot, pwr) = if info.ac_online {
-                                    (theme::ACCENT_GREEN, "原装适配器供电")
+                                    (p.accent_green, "原装适配器供电")
                                 } else {
-                                    (theme::ACCENT_ORANGE, "正在使用电池")
+                                    (p.accent_orange, "正在使用电池")
                                 };
                                 icons::render_status_dot(ui, dot, 2.5);
-                                ui.label(RichText::new(pwr).color(theme::TEXT_SECONDARY).size(11.0));
+                                ui.label(RichText::new(pwr).color(p.text_secondary).size(11.0));
                                 if is_boost {
                                     ui.label(
                                         RichText::new("· 强冷中")
-                                            .color(theme::ACCENT_ORANGE)
+                                            .color(p.accent_orange)
                                             .size(11.0),
                                     );
                                 }
                             });
                         } else {
-                            ui.label(RichText::new("读取中...").color(theme::TEXT_MUTED).size(13.0));
+                            ui.label(RichText::new("读取中...").color(p.text_muted).size(13.0));
                         }
                     });
             });

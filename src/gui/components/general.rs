@@ -2,7 +2,7 @@
 
 use std::sync::mpsc::Sender;
 
-use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, Margin, RichText, Stroke, Vec2};
 
 use crate::backend::windows::display::{DisplayPrefs, DisplayRefreshInfo};
 use crate::backend::{HardwareSwitch, HardwareSwitchesState, MuxMode};
@@ -100,25 +100,27 @@ fn render_mux_card(
         ui,
         "双显三模",
         |ui| {
+            let p = theme::of(ui);
             if let Some(mode) = mux_mode {
                 icons::render_badge(
                     ui,
                     mode.display_zh(),
-                    theme::ACCENT_CYAN,
-                    theme::TEXT_ON_ACCENT,
+                    p.accent_cyan,
+                    p.text_on_accent,
                     None,
                 );
             } else {
                 icons::render_badge(
                     ui,
                     "需服务/管理员权限",
-                    theme::BTN_INACTIVE_BG,
-                    theme::TEXT_SECONDARY,
+                    p.btn_inactive_bg,
+                    p.text_secondary,
                     None,
                 );
             }
         },
         |ui| {
+            let p = theme::of(ui);
             let modes = [
                 (
                     MuxMode::DgpuOnly,
@@ -152,18 +154,18 @@ fn render_mux_card(
                     }
 
                     let bg = if is_active {
-                        Color32::from_rgb(20, 36, 38)
+                        p.accent_tint_bg
                     } else if hovered {
-                        theme::BTN_HOVERED_BG
+                        p.btn_hovered_bg
                     } else {
-                        theme::BG_CARD_SUBTLE
+                        p.bg_card_subtle
                     };
                     let stroke = if is_active {
-                        Stroke::new(1.5_f32, theme::ACCENT_CYAN)
+                        Stroke::new(1.5_f32, p.accent_cyan)
                     } else if hovered {
-                        Stroke::new(1.0_f32, theme::BORDER_CONTROL)
+                        Stroke::new(1.0_f32, p.border_control)
                     } else {
-                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+                        Stroke::new(1.0_f32, p.border_subtle)
                     };
 
                     let res = egui::Frame::none()
@@ -179,9 +181,9 @@ fn render_mux_card(
                                     egui::Label::new(
                                         RichText::new(*title)
                                             .color(if is_active {
-                                                theme::ACCENT_TEXT
+                                                p.accent_text
                                             } else {
-                                                theme::TEXT_PRIMARY
+                                                p.text_primary
                                             })
                                             .strong()
                                             .size(13.0),
@@ -197,7 +199,7 @@ fn render_mux_card(
                                                 "mux_chk",
                                                 icons::SVG_CHECK,
                                                 Vec2::splat(13.0),
-                                                theme::ACCENT_TEXT,
+                                                p.accent_text,
                                             );
                                         },
                                     );
@@ -207,7 +209,7 @@ fn render_mux_card(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(*desc)
-                                        .color(theme::TEXT_SECONDARY)
+                                        .color(p.text_secondary)
                                         .size(11.0),
                                 )
                                 .wrap(true)
@@ -222,7 +224,7 @@ fn render_mux_card(
                         cols[idx].painter().rect_stroke(
                             rect.expand(1.5),
                             theme::ROUNDING_CARD,
-                            Stroke::new(1.5_f32, theme::ACCENT_TEXT),
+                            Stroke::new(1.5_f32, p.accent_text),
                         );
                     }
                     if interact.hovered() {
@@ -242,13 +244,13 @@ fn render_mux_card(
                     RichText::new(format!(
                         "提示: 当前未能读取双显状态 ({err})，请确保 MechrevoCtld 服务正在运行。"
                     ))
-                    .color(theme::ACCENT_ORANGE)
+                    .color(p.accent_orange)
                     .size(11.0),
                 );
             } else {
                 ui.label(
                     RichText::new("修改显卡输出模式后需重启电脑生效。")
-                        .color(theme::TEXT_MUTED)
+                        .color(p.text_muted)
                         .size(11.0),
                 )
                 .on_hover_text("设置写入 UEFI UniWillVariable；首次修改会自动备份出厂 NVRAM。");
@@ -267,21 +269,23 @@ fn render_refresh_card(
         ui,
         "屏幕刷新率",
         |ui| {
+            let p = theme::of(ui);
             if let Some(info) = display_info {
                 icons::render_badge(
                     ui,
                     &format!("{}×{} · {} Hz", info.width, info.height, info.current_hz),
-                    theme::BTN_INACTIVE_BG,
-                    theme::ACCENT_TEXT,
+                    p.btn_inactive_bg,
+                    p.accent_text,
                     None,
                 );
             }
         },
         |ui| {
+            let p = theme::of(ui);
             let Some(info) = display_info else {
                 ui.label(
                     RichText::new("非 Windows 桌面或暂未获取主屏幕刷新率列表")
-                        .color(theme::TEXT_MUTED)
+                        .color(p.text_muted)
                         .size(11.5),
                 );
                 return;
@@ -290,7 +294,7 @@ fn render_refresh_card(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("主屏幕刷新率")
-                        .color(theme::TEXT_PRIMARY)
+                        .color(p.text_primary)
                         .size(12.5),
                 );
                 ui.add_space(6.0);
@@ -324,7 +328,7 @@ fn render_refresh_card(
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("电池模式自动降刷")
-                            .color(theme::TEXT_SECONDARY)
+                            .color(p.text_secondary)
                             .size(12.0),
                     )
                     .on_hover_text("拔掉适配器时自动切换至最低刷新率省电，接通电源后自动恢复");
@@ -366,12 +370,13 @@ fn render_switch_tile(
     desc: &str,
     action_tx: &Sender<IpcAction>,
 ) {
+    let p = theme::of(ui);
     let is_on = state_opt == Some(true);
     let col_w = ui.available_width();
 
     egui::Frame::none()
-        .fill(theme::BG_CARD_SUBTLE)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .fill(p.bg_card_subtle)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .rounding(theme::ROUNDING_CARD)
         .inner_margin(Margin::symmetric(12.0, 9.0))
         .show(ui, |ui| {
@@ -386,7 +391,7 @@ fn render_switch_tile(
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("未读取")
-                                .color(theme::TEXT_MUTED)
+                                .color(p.text_muted)
                                 .size(10.5),
                         );
                     }
@@ -397,14 +402,14 @@ fn render_switch_tile(
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(
                                 RichText::new(switch.display_zh())
-                                    .color(theme::TEXT_PRIMARY)
+                                    .color(p.text_primary)
                                     .strong()
                                     .size(12.5),
                             );
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(desc)
-                                        .color(theme::TEXT_MUTED)
+                                        .color(p.text_muted)
                                         .size(11.0),
                                 )
                                 .wrap(true),

@@ -141,6 +141,7 @@ pub fn render_status_bar(
     ctx: &egui::Context,
     status_message: &mut Option<(String, bool, Instant)>,
 ) {
+    let p = theme::palette(ctx);
     let (has_status, is_err) = match status_message {
         Some((_, err, _)) => (true, *err),
         None => (false, false),
@@ -148,22 +149,22 @@ pub fn render_status_bar(
 
     let bottom_bg = if has_status {
         if is_err {
-            Color32::from_rgb(42, 18, 24)
+            p.status_err_bg
         } else {
-            Color32::from_rgb(16, 34, 36)
+            p.status_ok_bg
         }
     } else {
-        theme::BG_PANEL
+        p.bg_panel
     };
 
     let bottom_stroke = if has_status {
         if is_err {
-            Stroke::new(1.0_f32, theme::DANGER_FILL)
+            Stroke::new(1.0_f32, p.danger_fill)
         } else {
-            Stroke::new(1.0_f32, theme::ACCENT_CYAN)
+            Stroke::new(1.0_f32, p.accent_cyan)
         }
     } else {
-        Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+        Stroke::new(1.0_f32, p.border_subtle)
     };
 
     egui::TopBottomPanel::bottom("bottom_panel")
@@ -174,25 +175,26 @@ pub fn render_status_bar(
                 .inner_margin(Margin::symmetric(16.0, 5.0)),
         )
         .show(ctx, |ui| {
+            let p = theme::of(ui);
             ui.horizontal(|ui| {
                 ui.set_min_height(22.0);
                 if let Some((ref msg, is_err, _)) = status_message {
                     let (title, detail) = format_status_message(msg, *is_err);
                     let (badge_bg, badge_fg, icon_name, icon_svg, title_color) = if *is_err {
                         (
-                            theme::DANGER_FILL,
+                            p.danger_fill,
                             Color32::WHITE,
                             "alert_triangle",
                             icons::SVG_ALERT_TRIANGLE,
-                            theme::ACCENT_RED,
+                            p.accent_red,
                         )
                     } else {
                         (
-                            theme::ACCENT_CYAN,
-                            theme::TEXT_ON_ACCENT,
+                            p.accent_cyan,
+                            p.text_on_accent,
                             "check",
                             icons::SVG_CHECK,
-                            theme::TEXT_PRIMARY,
+                            p.text_primary,
                         )
                     };
 
@@ -214,12 +216,12 @@ pub fn render_status_bar(
                         let close_btn = icons::render_icon_button(
                             ui,
                             RichText::new("关闭")
-                                .color(theme::TEXT_SECONDARY)
+                                .color(p.text_secondary)
                                 .size(10.5),
                             "close",
                             icons::SVG_CLOSE,
                             Vec2::splat(10.0),
-                            theme::TEXT_SECONDARY,
+                            p.text_secondary,
                             true,
                         );
                         let close_clicked = close_btn.clicked();
@@ -247,7 +249,7 @@ pub fn render_status_bar(
                             RichText::new(
                                 "快捷键: [1] 狂暴 · [2] 平衡 · [3] 办公 · [B] 强冷 · [F5] 刷新 · [Ctrl+Q] 退出",
                             )
-                            .color(theme::TEXT_MUTED)
+                            .color(p.text_muted)
                             .size(11.0),
                         )
                         .truncate(true),

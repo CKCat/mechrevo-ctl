@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [ValidateSet('Install', 'Uninstall')]
     [string]$Action = 'Install',
@@ -45,35 +45,9 @@ function Invoke-Sc {
     }
 }
 
-function Backup-OemIccProfiles {
-    param([string]$BackupRoot)
-    $oemIccDirs = @(Get-ChildItem -Path 'C:\Program Files\OEM\*\UniwillService\MyControlCenter\ICCProfile' -Directory -ErrorAction SilentlyContinue)
-    if ($oemIccDirs.Count -eq 0) {
-        return
-    }
-    $iccBackup = Join-Path $BackupRoot 'ICCProfile'
-    $count = 0
-    foreach ($dir in $oemIccDirs) {
-        $icmFiles = @(Get-ChildItem -LiteralPath $dir.FullName -File -ErrorAction SilentlyContinue | Where-Object {
-            ($_.Extension -in '.icm', '.icc') -and ($_.Length -gt 0)
-        })
-        if ($icmFiles.Count -gt 0) {
-            New-Item -ItemType Directory -Path $iccBackup -Force | Out-Null
-            foreach ($f in $icmFiles) {
-                Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $iccBackup $f.Name) -Force
-                $count++
-            }
-        }
-    }
-    if ($count -gt 0) {
-        Write-Host "[+] Backed up $count factory ICC profile(s) to $iccBackup"
-    }
-}
-
-function Restore-BundledIccProfiles {
+function Deploy-BundledIccProfiles {
     param(
         [string]$IccSourceDir,
-        [string]$BackupRoot,
         [string]$InstallDir
     )
     if ([string]::IsNullOrWhiteSpace($IccSourceDir) -or (-not (Test-Path -LiteralPath $IccSourceDir))) {
@@ -87,18 +61,12 @@ function Restore-BundledIccProfiles {
     }
 
     $destIcc = Join-Path $InstallDir 'icc'
-    $iccBackup = Join-Path $BackupRoot 'ICCProfile'
     New-Item -ItemType Directory -Path $destIcc -Force | Out-Null
-    New-Item -ItemType Directory -Path $iccBackup -Force | Out-Null
 
     foreach ($f in $icmFiles) {
         Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $destIcc $f.Name) -Force
-        $backupFile = Join-Path $iccBackup $f.Name
-        if (-not (Test-Path -LiteralPath $backupFile) -or ((Get-Item -LiteralPath $backupFile).Length -eq 0)) {
-            Copy-Item -LiteralPath $f.FullName -Destination $backupFile -Force
-        }
     }
-    Write-Host "[+] Deployed $($icmFiles.Count) bundled ICC profile(s) to $destIcc and $iccBackup"
+    Write-Host "[+] Deployed $($icmFiles.Count) bundled ICC profile(s) to $destIcc"
 }
 
 function Remove-GuiShortcuts {
@@ -281,8 +249,7 @@ if (-not $SkipDriver) {
     Write-Host "[+] Kernel driver $driverServiceName is ready"
 }
 
-# 2. Backup OEM ICC profiles and disable conflicting GCUBridge if present
-Backup-OemIccProfiles -BackupRoot (Join-Path $programData 'mechrevo\oem_backup')
+# 2. Disable conflicting GCUBridge if present
 $oemSvc = Get-Service -Name $oemServiceName -ErrorAction SilentlyContinue
 if ($oemSvc) {
     if ($oemSvc.Status -ne 'Stopped') {
@@ -323,7 +290,7 @@ if (Test-Path -LiteralPath $DriverDir) {
     New-Item -ItemType Directory -Path $destDrv -Force | Out-Null
     Copy-Item -Path (Join-Path $DriverDir 'UWACPIDriver.*') -Destination $destDrv -Force
 }
-Restore-BundledIccProfiles -IccSourceDir $IccDir -BackupRoot (Join-Path $programData 'mechrevo\oem_backup') -InstallDir $InstallDir
+Deploy-BundledIccProfiles -IccSourceDir $IccDir -InstallDir $InstallDir
 Write-Host "[+] Deployed application files to $InstallDir"
 
 # 5. Register/update Windows Service with auto-restart failure policy

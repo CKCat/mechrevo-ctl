@@ -20,7 +20,7 @@ use super::components::keyboard::render_keyboard_row;
 use super::components::profile_cards::render_profile_section;
 use super::components::status_bar::render_status_bar;
 use super::components::sysinfo::render_sysinfo_tab;
-use super::components::telemetry::{classify_cpu_temp, classify_gpu_temp, render_telemetry_section};
+use super::components::telemetry::{classify_cpu_temp_for, classify_gpu_temp_for, render_telemetry_section};
 use super::components::{render_secondary_button, render_section_surface};
 use super::fonts::setup_custom_fonts;
 use super::icons;
@@ -90,6 +90,9 @@ pub struct MechrevoGuiApp {
     panel_close_watcher: Option<NamedEventWatcher>,
     panel_close_from_host: Arc<AtomicBool>,
     hosted_by_tray: bool,
+    theme_pref: theme::ThemePreference,
+    resolved_theme: theme::ResolvedTheme,
+    last_system_theme_check: Instant,
     pub window_visible: bool,
     minimize_to_tray: bool,
     autostart: bool,
@@ -108,8 +111,13 @@ impl MechrevoGuiApp {
         // Setup CJK fallback font
         setup_custom_fonts(&cc.egui_ctx);
 
-        // Configure visual design tokens from rust-egui-design
-        theme::configure_visuals(&cc.egui_ctx);
+        // Resolve and apply initial theme (defaults to System Light/Dark preference)
+        let theme_pref = theme::UiThemePrefs::load_default().theme;
+        let resolved_theme = theme::resolve_theme(
+            theme_pref,
+            theme::detect_system_is_dark(cc.integration_info.system_theme),
+        );
+        theme::configure_visuals(&cc.egui_ctx, resolved_theme);
 
         let (tray_tx, tray_rx) = channel::<TrayCommand>();
         let shared_tray = Arc::new(Mutex::new(None));
@@ -289,6 +297,9 @@ impl MechrevoGuiApp {
             panel_close_watcher,
             panel_close_from_host,
             hosted_by_tray,
+            theme_pref,
+            resolved_theme,
+            last_system_theme_check: Instant::now(),
             window_visible: !start_minimized,
             minimize_to_tray: true,
             autostart: is_autostart_enabled(),
@@ -369,10 +380,11 @@ fn render_nav_item(
     }
 
     if ui.is_rect_visible(rect) {
+        let p = theme::of(ui);
         let bg = if is_active {
-            Color32::from_rgb(24, 38, 42)
+            p.nav_active_bg
         } else if response.hovered() {
-            theme::BTN_HOVERED_BG
+            p.btn_hovered_bg
         } else {
             Color32::TRANSPARENT
         };
@@ -386,23 +398,23 @@ fn render_nav_item(
                 egui::pos2(rect.left(), rect.top() + 7.0),
                 egui::pos2(rect.left() + 3.0, rect.bottom() - 7.0),
             );
-            ui.painter().rect_filled(bar, 1.5_f32, theme::ACCENT_CYAN);
+            ui.painter().rect_filled(bar, 1.5_f32, p.accent_cyan);
         }
 
         if response.has_focus() {
             ui.painter().rect_stroke(
                 rect,
                 theme::ROUNDING_CONTROL,
-                Stroke::new(1.5_f32, theme::ACCENT_TEXT),
+                Stroke::new(1.5_f32, p.accent_text),
             );
         }
 
         let fg = if is_active || response.hovered() {
-            theme::TEXT_PRIMARY
+            p.text_primary
         } else {
-            theme::TEXT_SECONDARY
+            p.text_secondary
         };
-        let icon_tint = if is_active { theme::ACCENT_TEXT } else { fg };
+        let icon_tint = if is_active { p.accent_text } else { fg };
 
         // Paint SVG icon and text directly via painter (zero competing child widgets that can steal clicks).
         let icon_rect = egui::Rect::from_center_size(
@@ -437,17 +449,19 @@ fn render_nav_item(
 }
 
 fn render_sidebar_summary(ui: &mut egui::Ui, info_opt: Option<&SystemInfoReport>) {
+    let p = theme::of(ui);
     egui::Frame::none()
-        .fill(theme::BG_CARD_SUBTLE)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .fill(p.bg_card_subtle)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .rounding(theme::ROUNDING_CARD)
         .inner_margin(Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
+            let p = theme::of(ui);
             ui.set_min_width(ui.available_width());
             let Some(info) = info_opt else {
                 ui.label(
                     RichText::new("正在读取硬件状态...")
-                        .color(theme::TEXT_MUTED)
+                        .color(p.text_muted)
                         .size(11.0),
                 );
                 return;
@@ -457,16 +471,16 @@ fn render_sidebar_summary(ui: &mut egui::Ui, info_opt: Option<&SystemInfoReport>
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (dot_color, pwr_text) = if info.ac_online {
-                    (theme::ACCENT_GREEN, format!("AC 供电 · {bat_pct}%"))
+                    (p.accent_green, format!("AC 供电 · {bat_pct}%"))
                 } else {
-                    (theme::ACCENT_ORANGE, format!("电池供电 · {bat_pct}%"))
+                    (p.accent_orange, format!("电池供电 · {bat_pct}%"))
                 };
                 icons::render_status_dot(ui, dot_color, 3.0);
-                ui.label(RichText::new(pwr_text).color(theme::TEXT_PRIMARY).size(11.0));
+                ui.label(RichText::new(pwr_text).color(p.text_primary).size(11.0));
             });
 
             ui.add_space(4.0);
-            let (_, cpu_color) = classify_cpu_temp(info.cpu_temp_c);
+            let (_, cpu_color) = classify_cpu_temp_for(info.cpu_temp_c, p);
             let cpu_temp = info
                 .cpu_temp_c
                 .map(|t| format!("{t}°C"))
@@ -477,7 +491,7 @@ fn render_sidebar_summary(ui: &mut egui::Ui, info_opt: Option<&SystemInfoReport>
                 .unwrap_or_else(|| "--W".to_string());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new("CPU").color(theme::TEXT_MUTED).size(10.5));
+                ui.label(RichText::new("CPU").color(p.text_muted).size(10.5));
                 ui.label(
                     RichText::new(cpu_temp)
                         .color(cpu_color)
@@ -487,16 +501,16 @@ fn render_sidebar_summary(ui: &mut egui::Ui, info_opt: Option<&SystemInfoReport>
                 );
                 ui.label(
                     RichText::new(format!("· {cpu_pl}"))
-                        .color(theme::TEXT_SECONDARY)
+                        .color(p.text_secondary)
                         .monospace()
                         .size(10.5),
                 );
             });
 
             let gpu_line = if info.gpu_d3cold {
-                ("休眠 0W".to_string(), theme::ACCENT_GREEN)
+                ("休眠 0W".to_string(), p.accent_green)
             } else {
-                let (_, gpu_color) = classify_gpu_temp(info.gpu_temp_c);
+                let (_, gpu_color) = classify_gpu_temp_for(info.gpu_temp_c, p);
                 let g_t = info
                     .gpu_temp_c
                     .map(|t| format!("{t}°C"))
@@ -510,7 +524,7 @@ fn render_sidebar_summary(ui: &mut egui::Ui, info_opt: Option<&SystemInfoReport>
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new("GPU").color(theme::TEXT_MUTED).size(10.5));
+                ui.label(RichText::new("GPU").color(p.text_muted).size(10.5));
                 ui.label(
                     RichText::new(gpu_line.0)
                         .color(gpu_line.1)
@@ -528,10 +542,10 @@ fn render_sidebar_summary(ui: &mut egui::Ui, info_opt: Option<&SystemInfoReport>
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new("风扇").color(theme::TEXT_MUTED).size(10.5));
+                ui.label(RichText::new("风扇").color(p.text_muted).size(10.5));
                 ui.label(
                     RichText::new(fan_txt)
-                        .color(theme::TEXT_SECONDARY)
+                        .color(p.text_secondary)
                         .monospace()
                         .size(10.5),
                 );
@@ -570,7 +584,7 @@ impl eframe::App for MechrevoGuiApp {
         self.shutdown_tray();
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         if self.main_hwnd.load(Ordering::Relaxed) == 0 {
             let found = super::tray::find_main_window_hwnd(super::MAIN_WINDOW_TITLE);
@@ -776,8 +790,24 @@ impl eframe::App for MechrevoGuiApp {
             }
         }
 
+        // Live system theme tracking when ThemePreference::System is active.
+        let frame_system_theme = frame.info().system_theme;
+        if self.theme_pref == theme::ThemePreference::System
+            && self.last_system_theme_check.elapsed() >= Duration::from_secs(2)
+        {
+            self.last_system_theme_check = Instant::now();
+            let next_resolved =
+                theme::resolve_theme(self.theme_pref, theme::detect_system_is_dark(frame_system_theme));
+            if next_resolved != self.resolved_theme {
+                self.resolved_theme = next_resolved;
+                theme::configure_visuals(ctx, next_resolved);
+            }
+        }
+
         // 1. Bottom Status Bar (0-CLS Stabilized)
         render_status_bar(ctx, &mut self.status_message);
+
+        let p = theme::palette(ctx);
 
         // 2. Left Navigation Sidebar
         egui::SidePanel::left("nav_sidebar")
@@ -785,11 +815,12 @@ impl eframe::App for MechrevoGuiApp {
             .resizable(false)
             .frame(
                 egui::Frame::none()
-                    .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .fill(p.bg_panel)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .inner_margin(theme::MARGIN_PANEL),
             )
             .show(ctx, |ui| {
+                let p = theme::of(ui);
                 // Brand block
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -800,13 +831,13 @@ impl eframe::App for MechrevoGuiApp {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(
                             RichText::new("机械革命")
-                                .color(theme::TEXT_PRIMARY)
+                                .color(p.text_primary)
                                 .strong()
                                 .size(14.5),
                         );
                         ui.label(
                             RichText::new("控制中心 · v0.2.0")
-                                .color(theme::TEXT_MUTED)
+                                .color(p.text_muted)
                                 .size(10.5),
                         );
                     });
@@ -816,7 +847,7 @@ impl eframe::App for MechrevoGuiApp {
                     ui.add(
                         egui::Label::new(
                             RichText::new(&info.chassis)
-                                .color(theme::TEXT_SECONDARY)
+                                .color(p.text_secondary)
                                 .size(11.0),
                         )
                         .truncate(true),
@@ -851,6 +882,41 @@ impl eframe::App for MechrevoGuiApp {
                         render_sidebar_summary(ui, self.info.as_ref());
                         ui.add_space(4.0);
 
+                        let mut next_pref = self.theme_pref;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("主题外观")
+                                    .color(p.text_secondary)
+                                    .size(11.5),
+                            );
+                            egui::ComboBox::from_id_source("sidebar_theme_selector")
+                                .selected_text(next_pref.display_zh())
+                                .width(102.0)
+                                .show_ui(ui, |ui| {
+                                    for opt in [
+                                        theme::ThemePreference::System,
+                                        theme::ThemePreference::Dark,
+                                        theme::ThemePreference::Light,
+                                    ] {
+                                        if ui
+                                            .selectable_label(next_pref == opt, opt.display_zh())
+                                            .clicked()
+                                        {
+                                            next_pref = opt;
+                                        }
+                                    }
+                                });
+                        });
+                        if next_pref != self.theme_pref {
+                            self.theme_pref = next_pref;
+                            let _ = (theme::UiThemePrefs { theme: next_pref }).save_default();
+                            self.resolved_theme = theme::resolve_theme(
+                                next_pref,
+                                theme::detect_system_is_dark(frame_system_theme),
+                            );
+                            theme::configure_visuals(ui.ctx(), self.resolved_theme);
+                        }
+
                         let auto_resp = ui
                             .checkbox(&mut self.auto_refresh, "自动遥测 (2s)")
                             .on_hover_text("开启后每 2 秒自动刷新温度、功耗与风扇转速");
@@ -874,8 +940,9 @@ impl eframe::App for MechrevoGuiApp {
 
         // 3. Central Scrollable & Centered Max-Width Content
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(theme::BG_BASE))
+            .frame(egui::Frame::none().fill(p.bg_base))
             .show(ctx, |ui| {
+                let p = theme::of(ui);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -901,13 +968,13 @@ impl eframe::App for MechrevoGuiApp {
                                         ui.spacing_mut().item_spacing.y = 2.0;
                                         ui.label(
                                             RichText::new(title)
-                                                .color(theme::TEXT_PRIMARY)
+                                                .color(p.text_primary)
                                                 .strong()
                                                 .size(18.0),
                                         );
                                         ui.label(
                                             RichText::new(subtitle)
-                                                .color(theme::TEXT_MUTED)
+                                                .color(p.text_muted)
                                                 .size(11.5),
                                         );
                                     });
@@ -922,7 +989,7 @@ impl eframe::App for MechrevoGuiApp {
                                                     "refresh_hdr",
                                                     icons::SVG_REFRESH,
                                                     Vec2::splat(12.0),
-                                                    theme::TEXT_PRIMARY,
+                                                    p.text_primary,
                                                     false,
                                                 );
                                                 if btn.clicked() {

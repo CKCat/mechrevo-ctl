@@ -17,6 +17,7 @@ use super::theme;
 
 /// Renders a native-style accessible capsule toggle switch (`36x20px`) with keyboard focus ring.
 pub fn render_toggle_switch(ui: &mut egui::Ui, checked: bool, enabled: bool) -> Response {
+    let p = theme::of(ui);
     let desired_size = Vec2::new(36.0, 20.0);
     let sense = if enabled {
         Sense::click()
@@ -34,29 +35,29 @@ pub fn render_toggle_switch(ui: &mut egui::Ui, checked: bool, enabled: bool) -> 
 
         let (track_bg, track_stroke, knob_color) = if !enabled {
             (
-                theme::BG_CARD_SUBTLE,
-                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
-                theme::TEXT_MUTED,
+                p.bg_card_subtle,
+                Stroke::new(1.0_f32, p.border_subtle),
+                p.text_muted,
             )
         } else if checked {
             let fill = if response.hovered() {
-                theme::ACCENT_TEXT
+                p.accent_text
             } else {
-                theme::ACCENT_CYAN
+                p.accent_cyan
             };
-            (fill, Stroke::NONE, theme::TEXT_ON_ACCENT)
+            (fill, Stroke::NONE, p.text_on_accent)
         } else {
             let fill = if response.hovered() {
-                theme::BTN_HOVERED_BG
+                p.btn_hovered_bg
             } else {
-                theme::BTN_INACTIVE_BG
+                p.btn_inactive_bg
             };
             let border = if response.hovered() {
-                theme::ACCENT_TEXT
+                p.accent_text
             } else {
-                theme::BORDER_CONTROL
+                p.border_control
             };
-            (fill, Stroke::new(1.0_f32, border), theme::TEXT_PRIMARY)
+            (fill, Stroke::new(1.0_f32, border), p.text_primary)
         };
 
         let track_rounding = Rounding::same(rect.height() * 0.5);
@@ -66,7 +67,7 @@ pub fn render_toggle_switch(ui: &mut egui::Ui, checked: bool, enabled: bool) -> 
             painter.rect_stroke(
                 rect.expand(2.5),
                 Rounding::same(rect.height() * 0.5 + 2.5),
-                Stroke::new(1.5_f32, theme::ACCENT_TEXT),
+                Stroke::new(1.5_f32, p.accent_text),
             );
         }
 
@@ -81,15 +82,16 @@ pub fn render_toggle_switch(ui: &mut egui::Ui, checked: bool, enabled: bool) -> 
     response
 }
 
-/// Renders a primary emphasis action button (teal fill, high-contrast dark text).
+/// Renders a primary emphasis action button (teal fill, high-contrast text).
 pub fn render_primary_button(ui: &mut egui::Ui, label: &str) -> Response {
+    let p = theme::of(ui);
     let btn = egui::Button::new(
         RichText::new(label)
-            .color(theme::TEXT_ON_ACCENT)
+            .color(p.text_on_accent)
             .strong()
             .size(12.0),
     )
-    .fill(theme::ACCENT_CYAN)
+    .fill(p.accent_cyan)
     .stroke(Stroke::NONE)
     .rounding(theme::ROUNDING_CONTROL);
 
@@ -100,15 +102,16 @@ pub fn render_primary_button(ui: &mut egui::Ui, label: &str) -> Response {
     resp
 }
 
-/// Renders a secondary neutral action button (`BG_CONTROL` fill, `BORDER_CONTROL` outline).
+/// Renders a secondary neutral action button (`btn_inactive_bg` fill, `border_control` outline).
 pub fn render_secondary_button(ui: &mut egui::Ui, label: &str) -> Response {
+    let p = theme::of(ui);
     let btn = egui::Button::new(
         RichText::new(label)
-            .color(theme::TEXT_PRIMARY)
+            .color(p.text_primary)
             .size(12.0),
     )
-    .fill(theme::BTN_INACTIVE_BG)
-    .stroke(Stroke::new(1.0_f32, theme::BORDER_CONTROL))
+    .fill(p.btn_inactive_bg)
+    .stroke(Stroke::new(1.0_f32, p.border_control))
     .rounding(theme::ROUNDING_CONTROL);
 
     let resp = ui.add(btn);
@@ -125,24 +128,25 @@ pub fn render_pill_button(
     is_active: bool,
     accent_color: Color32,
 ) -> bool {
+    let p = theme::of(ui);
     let text = RichText::new(label)
         .color(if is_active {
-            theme::TEXT_PRIMARY
+            p.text_primary
         } else {
-            theme::TEXT_SECONDARY
+            p.text_secondary
         })
         .strong()
         .size(11.5);
 
     let (fill, stroke) = if is_active {
         (
-            Color32::from_rgb(20, 44, 46),
+            p.accent_tint_bg,
             Stroke::new(1.5_f32, accent_color),
         )
     } else {
         (
-            theme::BTN_INACTIVE_BG,
-            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+            p.btn_inactive_bg,
+            Stroke::new(1.0_f32, p.border_subtle),
         )
     };
 
@@ -181,9 +185,10 @@ pub fn render_section_surface(
     right_slot: impl FnOnce(&mut egui::Ui),
     body: impl FnOnce(&mut egui::Ui),
 ) {
+    let p = theme::of(ui);
     egui::Frame::none()
-        .fill(theme::BG_CARD)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .fill(p.bg_card)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .rounding(theme::ROUNDING_CONTAINER)
         .inner_margin(theme::MARGIN_CARD)
         .show(ui, |ui| {
@@ -191,7 +196,7 @@ pub fn render_section_surface(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(title)
-                        .color(theme::TEXT_PRIMARY)
+                        .color(p.text_primary)
                         .strong()
                         .size(13.5),
                 );
@@ -211,6 +216,7 @@ pub fn render_setting_row(
     tooltip: Option<&str>,
     trailing: impl FnOnce(&mut egui::Ui),
 ) {
+    let p = theme::of(ui);
     let row_resp = ui
         .horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -221,14 +227,14 @@ pub fn render_setting_row(
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(
                             RichText::new(title)
-                                .color(theme::TEXT_PRIMARY)
+                                .color(p.text_primary)
                                 .strong()
                                 .size(12.5),
                         );
                         ui.add(
                             egui::Label::new(
                                 RichText::new(description)
-                                    .color(theme::TEXT_MUTED)
+                                    .color(p.text_muted)
                                     .size(11.0),
                             )
                             .wrap(true),
