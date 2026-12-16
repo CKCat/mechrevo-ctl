@@ -939,17 +939,22 @@ impl ksni::Tray for MechrevoTray {
     }
 
     fn icon_name(&self) -> String {
-        "mechrevo-control-center".to_string()
+        String::new()
     }
 
-    fn icon_theme_path(&self) -> String {
-        if let Ok(home) = std::env::var("HOME") {
-            let local_dir = format!("{}/.local/share/icons/hicolor/scalable/apps", home);
-            if std::path::Path::new(&local_dir).exists() {
-                return local_dir;
-            }
-        }
-        "/usr/share/icons/hicolor/scalable/apps".to_string()
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        let (rgba, width, height) = crate::gui::icons::load_tray_icon_rgba(&self.active_profile);
+        let Ok(w) = i32::try_from(width) else {
+            return Vec::new();
+        };
+        let Ok(h) = i32::try_from(height) else {
+            return Vec::new();
+        };
+        vec![ksni::Icon {
+            width: w,
+            height: h,
+            data: crate::gui::icons::rgba_to_argb32_network_order(&rgba),
+        }]
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {

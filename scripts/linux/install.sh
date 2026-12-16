@@ -7,12 +7,21 @@
 set -e
 
 if [ "$EUID" -ne 0 ]; then
-  echo "[!] 请使用 root 权限运行此脚本: sudo ./install.sh"
+  echo "[!] 请使用 root 权限运行此脚本: sudo ./scripts/linux/install.sh"
   exit 1
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+
+# 同时支持仓库目录 (scripts/linux/install.sh) 与离线安装包根目录 (./install.sh)
+if [ -f "$SCRIPT_DIR/mechrevo-ctl" ] && [ -f "$SCRIPT_DIR/mechrevo-ctld" ] && [ -f "$SCRIPT_DIR/mechrevo-gui" ]; then
+  ASSET_ROOT="$SCRIPT_DIR"
+  BIN_SRC_DIR="$SCRIPT_DIR"
+else
+  ASSET_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+  BIN_SRC_DIR="$ASSET_ROOT/target/release"
+fi
+cd "$ASSET_ROOT"
 
 echo "[*] 检测 Rust 编译构建工具链与二进制文件..."
 
@@ -31,24 +40,25 @@ elif [ -d "$HOME/.cargo/bin" ]; then
 fi
 
 # 若已存在预编译完成的原生 Release 二进制文件，直接进行部署安装
-if [ -f "target/release/mechrevo-ctl" ] && [ -f "target/release/mechrevo-ctld" ] && [ -f "target/release/mechrevo-gui" ]; then
-  echo "[+] 检测到已就绪的原生 Release 二进制文件，直接使用当前构建产物。"
+if [ -f "$BIN_SRC_DIR/mechrevo-ctl" ] && [ -f "$BIN_SRC_DIR/mechrevo-ctld" ] && [ -f "$BIN_SRC_DIR/mechrevo-gui" ]; then
+  echo "[+] 检测到已就绪的原生 Release 二进制文件，直接使用当前构建产物 ($BIN_SRC_DIR)。"
 else
   CARGO_BIN="$(command -v cargo || true)"
   if [ -z "$CARGO_BIN" ] || [ ! -x "$CARGO_BIN" ]; then
-    echo "[!] 错误: 未检测到 Rust 工具链 (cargo)，且 target/release/ 目录下无构建产物。"
+    echo "[!] 错误: 未检测到 Rust 工具链 (cargo)，且 $BIN_SRC_DIR 目录下无构建产物。"
     echo "    请先安装 Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
     exit 1
   fi
 
-  echo "[*] 使用 Rust 编译器构建原生 Release 二进制文件 (cargo build --release)..."
+  echo "[*] 使用 Rust 编译器构建原生 Release 二进制文件 (cargo build --locked --release --bins)..."
   if [ -n "$SUDO_USER" ] && id "$SUDO_USER" >/dev/null 2>&1; then
-    runuser -u "$SUDO_USER" -- env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "$CARGO_BIN" build --release 2>/dev/null \
-      || sudo -u "$SUDO_USER" env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "$CARGO_BIN" build --release 2>/dev/null \
-      || $CARGO_BIN build --release
+    runuser -u "$SUDO_USER" -- env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "$CARGO_BIN" build --locked --release --bins 2>/dev/null \
+      || sudo -u "$SUDO_USER" env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "$CARGO_BIN" build --locked --release --bins 2>/dev/null \
+      || "$CARGO_BIN" build --locked --release --bins
   else
-    $CARGO_BIN build --release
+    "$CARGO_BIN" build --locked --release --bins
   fi
+  BIN_SRC_DIR="$ASSET_ROOT/target/release"
 fi
 
 BIN_DIR="/usr/local/bin"
@@ -60,9 +70,14 @@ fi
 systemctl stop mechrevo-ctl.service 2>/dev/null || true
 
 echo "[*] 安装原生二进制文件至 $BIN_DIR..."
-install -m 755 target/release/mechrevo-ctl "$BIN_DIR/mechrevo-ctl"
-install -m 755 target/release/mechrevo-ctld "$BIN_DIR/mechrevo-ctld"
-install -m 755 target/release/mechrevo-gui "$BIN_DIR/mechrevo-gui"
+install -m 755 "$BIN_SRC_DIR/mechrevo-ctl" "$BIN_DIR/mechrevo-ctl"
+install -m 755 "$BIN_SRC_DIR/mechrevo-ctld" "$BIN_DIR/mechrevo-ctld"
+install -m 755 "$BIN_SRC_DIR/mechrevo-gui" "$BIN_DIR/mechrevo-gui"
+
+if [ -f "$SCRIPT_DIR/uninstall.sh" ]; then
+  mkdir -p /usr/local/share/mechrevo-ctl
+  install -m 755 "$SCRIPT_DIR/uninstall.sh" /usr/local/share/mechrevo-ctl/uninstall.sh
+fi
 
 # 清理可能残留于普通用户 ~/.local/bin 中的同名影子二进制，防止 PATH 环境变量覆盖系统最新版本
 if [ -n "$SUDO_USER" ] && id "$SUDO_USER" >/dev/null 2>&1; then
@@ -75,17 +90,26 @@ if [ -n "$SUDO_USER" ] && id "$SUDO_USER" >/dev/null 2>&1; then
   done
 fi
 
-echo "[*] 安装桌面应用程序启动器与图标..."
-if [ -f "gui/mechrevo-control-center.desktop" ]; then
+echo "[*] 安装桌面应用程序启动器与官方图标..."
+if [ -f "$ASSET_ROOT/gui/mechrevo-control-center.desktop" ]; then
   mkdir -p /usr/share/applications
-  install -m 644 gui/mechrevo-control-center.desktop /usr/share/applications/mechrevo-control-center.desktop
+  install -m 644 "$ASSET_ROOT/gui/mechrevo-control-center.desktop" /usr/share/applications/mechrevo-control-center.desktop
 fi
 
-if [ -f "gui/mechrevo-control-center.svg" ]; then
+if [ -f "$ASSET_ROOT/gui/mechrevo-control-center.png" ]; then
+  mkdir -p /usr/share/icons/hicolor/256x256/apps
+  mkdir -p /usr/share/pixmaps
+  install -m 644 "$ASSET_ROOT/gui/mechrevo-control-center.png" /usr/share/icons/hicolor/256x256/apps/mechrevo-control-center.png
+  install -m 644 "$ASSET_ROOT/gui/mechrevo-control-center.png" /usr/share/pixmaps/mechrevo-control-center.png
+  rm -f /usr/share/icons/hicolor/scalable/apps/mechrevo-control-center.svg
+  rm -f /usr/share/pixmaps/mechrevo-control-center.svg
+  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications 2>/dev/null || true
+elif [ -f "$ASSET_ROOT/gui/mechrevo-control-center.svg" ]; then
   mkdir -p /usr/share/icons/hicolor/scalable/apps
   mkdir -p /usr/share/pixmaps
-  install -m 644 gui/mechrevo-control-center.svg /usr/share/icons/hicolor/scalable/apps/mechrevo-control-center.svg
-  install -m 644 gui/mechrevo-control-center.svg /usr/share/pixmaps/mechrevo-control-center.svg
+  install -m 644 "$ASSET_ROOT/gui/mechrevo-control-center.svg" /usr/share/icons/hicolor/scalable/apps/mechrevo-control-center.svg
+  install -m 644 "$ASSET_ROOT/gui/mechrevo-control-center.svg" /usr/share/pixmaps/mechrevo-control-center.svg
   command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications 2>/dev/null || true
 fi
@@ -130,9 +154,9 @@ if systemctl is-active --quiet power-profiles-daemon.service 2>/dev/null; then
 fi
 
 # 1. 安装 systemd 服务
-if [ -d "/etc/systemd/system" ]; then
+if [ -d "/etc/systemd/system" ] && [ -f "$ASSET_ROOT/systemd/mechrevo-ctl.service" ]; then
   DAEMON_BIN="$BIN_DIR/mechrevo-ctld"
-  sed "s|^ExecStart=.*|ExecStart=$DAEMON_BIN|" systemd/mechrevo-ctl.service > /etc/systemd/system/mechrevo-ctl.service
+  sed "s|^ExecStart=.*|ExecStart=$DAEMON_BIN|" "$ASSET_ROOT/systemd/mechrevo-ctl.service" > /etc/systemd/system/mechrevo-ctl.service
   systemctl daemon-reload
   systemctl enable mechrevo-ctl.service
   systemctl restart mechrevo-ctl.service
@@ -147,8 +171,8 @@ elif [ -d "/lib/systemd/system-sleep" ]; then
   SLEEP_HOOK_DIR="/lib/systemd/system-sleep"
 fi
 
-if [ -n "$SLEEP_HOOK_DIR" ]; then
-  cp systemd/mechrevo-ctl-resume.sh "$SLEEP_HOOK_DIR/"
+if [ -n "$SLEEP_HOOK_DIR" ] && [ -f "$ASSET_ROOT/systemd/mechrevo-ctl-resume.sh" ]; then
+  cp "$ASSET_ROOT/systemd/mechrevo-ctl-resume.sh" "$SLEEP_HOOK_DIR/"
   chmod +x "$SLEEP_HOOK_DIR/mechrevo-ctl-resume.sh"
   echo "[+] 系统睡眠唤醒恢复钩子已就绪: $SLEEP_HOOK_DIR/mechrevo-ctl-resume.sh"
 fi
@@ -221,7 +245,7 @@ if ! lsmod 2>/dev/null | grep -qE "tuxedo_keyboard|uniwill_wmi"; then
   echo "    当前状态下 CPU 功耗限制 (RAPL)、EPP 调频、电源状态探测等核心功能均正常工作。"
   echo "    若需要进一步激活【电池充至80%养护 (battery 80)】、【键盘背光调节 (keyboard)】与【风扇100%强冷 (fan-boost)】:"
   echo "    可一键运行专属驱动配置脚本:"
-  echo "        sudo ./scripts/setup-tuxedo-drivers.sh"
+  echo "        sudo $SCRIPT_DIR/setup-tuxedo-drivers.sh"
   echo "------------------------------------------------------------------"
 fi
 

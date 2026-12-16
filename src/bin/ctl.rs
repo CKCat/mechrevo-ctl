@@ -565,7 +565,7 @@ fn cmd_gui() -> Result<()> {
         }
         Err(e) => {
             eprintln!("[!] Failed to launch mechrevo-gui: {}", e);
-            eprintln!("[!] Hint: Make sure mechrevo-gui is installed or run 'sudo ./install.sh'.");
+            eprintln!("[!] Hint: Make sure mechrevo-gui is installed or run 'sudo ./scripts/linux/install.sh'.");
             std::process::exit(1);
         }
     }

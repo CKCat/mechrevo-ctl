@@ -13,12 +13,12 @@ pub fn format_status_message(raw: &str, is_err: bool) -> (String, Option<String>
         if raw.contains("charge_control") || raw.contains("Battery") || raw.contains("battery") {
             (
                 "电池充电养护阈值配置失败: 硬件节点不可用".to_string(),
-                Some("当前 Linux 内核未挂载 Uniwill/Tuxedo 电池扩展驱动，可运行 sudo ./scripts/setup-tuxedo-drivers.sh 激活".to_string()),
+                Some("当前 Linux 内核未挂载 Uniwill/Tuxedo 电池扩展驱动，可运行 sudo ./scripts/linux/setup-tuxedo-drivers.sh 激活".to_string()),
             )
         } else if raw.contains("fan_boost") || raw.contains("Fan boost") || raw.contains("fan-boost") {
             (
                 "散热强冷配置失败: 硬件节点不可用".to_string(),
-                Some("请在终端运行 sudo ./scripts/setup-tuxedo-drivers.sh 激活 EC 强冷控制".to_string()),
+                Some("请在终端运行 sudo ./scripts/linux/setup-tuxedo-drivers.sh 激活 EC 强冷控制".to_string()),
             )
         } else if raw.contains("Permission denied") {
             (

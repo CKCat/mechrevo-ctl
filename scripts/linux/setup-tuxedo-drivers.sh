@@ -8,8 +8,17 @@
 set -e
 
 if [ "$EUID" -ne 0 ]; then
-  echo "[!] 请使用 root 权限运行此脚本: sudo ./scripts/setup-tuxedo-drivers.sh"
+  echo "[!] 请使用 root 权限运行此脚本: sudo ./scripts/linux/setup-tuxedo-drivers.sh"
   exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/mechrevo-ctl" ] && [ -d "$SCRIPT_DIR/systemd" ]; then
+  ASSET_ROOT="$SCRIPT_DIR"
+  BIN_SRC_DIR="$SCRIPT_DIR"
+else
+  ASSET_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+  BIN_SRC_DIR="$ASSET_ROOT/target/release"
 fi
 
 echo "=================================================================="
@@ -201,7 +210,7 @@ EOF
 
 # 5. 更新 systemd 服务单元并配置自愈 ExecStartPre
 echo "[*] 5/6 正在更新 systemd 服务定义以确立开机自愈机制..."
-SERVICE_SRC="$(dirname "$0")/../systemd/mechrevo-ctl.service"
+SERVICE_SRC="$ASSET_ROOT/systemd/mechrevo-ctl.service"
 if [ -f "$SERVICE_SRC" ]; then
   cp "$SERVICE_SRC" /etc/systemd/system/mechrevo-ctl.service
   systemctl daemon-reload
@@ -211,11 +220,10 @@ fi
 systemctl stop mechrevo-ctl.service 2>/dev/null || true
 
 # 同步最新编译二进制文件至 /usr/local/bin 并清理用户目录影子文件
-TARGET_DIR="$(dirname "$0")/../target/release"
-if [ -d "$TARGET_DIR" ]; then
+if [ -d "$BIN_SRC_DIR" ]; then
   for bin in mechrevo-ctl mechrevo-ctld mechrevo-gui; do
-    if [ -f "$TARGET_DIR/$bin" ]; then
-      install -m 755 "$TARGET_DIR/$bin" "/usr/local/bin/$bin"
+    if [ -f "$BIN_SRC_DIR/$bin" ]; then
+      install -m 755 "$BIN_SRC_DIR/$bin" "/usr/local/bin/$bin"
     fi
   done
   if [ -n "$SUDO_USER" ] && id "$SUDO_USER" >/dev/null 2>&1; then

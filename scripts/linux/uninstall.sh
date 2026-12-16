@@ -9,7 +9,7 @@
 set -e
 
 if [ "$EUID" -ne 0 ]; then
-  echo "[!] 请使用 root 权限运行此脚本: sudo ./uninstall.sh"
+  echo "[!] 请使用 root 权限运行此脚本: sudo ./scripts/linux/uninstall.sh"
   exit 1
 fi
 
@@ -52,8 +52,11 @@ if [ -n "$SUDO_USER" ] && id "$SUDO_USER" >/dev/null 2>&1; then
   USER_HOME="$(eval echo ~"$SUDO_USER")"
   rm -f "$USER_HOME/.config/autostart/mechrevo-control-center.desktop"
 fi
+rm -f /usr/share/icons/hicolor/256x256/apps/mechrevo-control-center.png
+rm -f /usr/share/pixmaps/mechrevo-control-center.png
 rm -f /usr/share/icons/hicolor/scalable/apps/mechrevo-control-center.svg
 rm -f /usr/share/pixmaps/mechrevo-control-center.svg
+rm -rf /usr/local/share/mechrevo-ctl
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications 2>/dev/null || true
 
