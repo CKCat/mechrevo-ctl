@@ -79,9 +79,6 @@ install -m 644 "$REPO_ROOT/gui/mechrevo-control-center.desktop" "$STAGE_DIR/gui/
 if [ -f "$REPO_ROOT/gui/mechrevo-control-center.png" ]; then
   install -m 644 "$REPO_ROOT/gui/mechrevo-control-center.png" "$STAGE_DIR/gui/mechrevo-control-center.png"
 fi
-if [ -f "$REPO_ROOT/gui/mechrevo-control-center.svg" ]; then
-  install -m 644 "$REPO_ROOT/gui/mechrevo-control-center.svg" "$STAGE_DIR/gui/mechrevo-control-center.svg"
-fi
 
 install -m 644 "$REPO_ROOT/systemd/mechrevo-ctl.service" "$STAGE_DIR/systemd/mechrevo-ctl.service"
 install -m 755 "$REPO_ROOT/systemd/mechrevo-ctl-resume.sh" "$STAGE_DIR/systemd/mechrevo-ctl-resume.sh"

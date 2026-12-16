@@ -105,13 +105,6 @@ if [ -f "$ASSET_ROOT/gui/mechrevo-control-center.png" ]; then
   rm -f /usr/share/pixmaps/mechrevo-control-center.svg
   command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications 2>/dev/null || true
-elif [ -f "$ASSET_ROOT/gui/mechrevo-control-center.svg" ]; then
-  mkdir -p /usr/share/icons/hicolor/scalable/apps
-  mkdir -p /usr/share/pixmaps
-  install -m 644 "$ASSET_ROOT/gui/mechrevo-control-center.svg" /usr/share/icons/hicolor/scalable/apps/mechrevo-control-center.svg
-  install -m 644 "$ASSET_ROOT/gui/mechrevo-control-center.svg" /usr/share/pixmaps/mechrevo-control-center.svg
-  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
-  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications 2>/dev/null || true
 fi
 
 # 安装桌面用户开机静默自启配置 (XDG Autostart，可通过图形界面底部复选框随时开关)

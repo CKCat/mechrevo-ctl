@@ -29,7 +29,7 @@
 │   ├── linux-support.md        # Linux 架构、内核子系统、驱动与运维设计文档
 │   └── windows-support.md      # Windows 硬件协议、EC/WMI/UEFI 架构设计文档
 ├── drivers/windows/            # 内置 WHQL 签名 UWACPIDriver 与出厂 ICC 校色文件
-├── gui/                        # 官方图标资产 (.ico / .png / .svg) 与 Linux .desktop
+├── gui/                        # 官方图标资产 (.ico / .png) 与 Linux .desktop
 ├── scripts/
 │   ├── windows/
 │   │   ├── install.ps1         # Windows 管理员安装 / 卸载脚本
