@@ -2,6 +2,11 @@
 
 pub const DEFAULT_LOCK_NAME: &str = "Local\\MechrevoControlCenterGuiSingleInstance";
 pub const DEFAULT_ACTIVATE_EVENT_NAME: &str = "Local\\MechrevoControlCenterGuiActivate";
+pub const DEFAULT_QUIT_EVENT_NAME: &str = "Local\\MechrevoControlCenterGuiQuit";
+pub const DEFAULT_COLOR_SYNC_EVENT_NAME: &str = "Local\\MechrevoControlCenterGuiColorSync";
+pub const DEFAULT_PANEL_LOCK_NAME: &str = "Local\\MechrevoControlCenterGuiPanelSingleInstance";
+pub const DEFAULT_PANEL_ACTIVATE_EVENT_NAME: &str = "Local\\MechrevoControlCenterGuiPanelActivate";
+pub const DEFAULT_PANEL_CLOSE_EVENT_NAME: &str = "Local\\MechrevoControlCenterGuiPanelClose";
 
 /// Returns whether launching a duplicate GUI instance should activate the running window.
 pub const fn should_activate_existing_instance(start_minimized: bool) -> bool {
@@ -23,8 +28,8 @@ mod platform {
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForMultipleObjects,
-        EVENT_MODIFY_STATE, INFINITE,
+        CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, SetEvent,
+        SetProcessWorkingSetSize, WaitForMultipleObjects, EVENT_MODIFY_STATE, INFINITE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, FindWindowW, IsIconic, SetForegroundWindow,
@@ -177,6 +182,124 @@ mod platform {
         }
     }
 
+    pub fn signal_named_event(event_name: &str) -> bool {
+        if event_name.is_empty() {
+            return false;
+        }
+        let wide_event = to_wide_null(event_name);
+        // SAFETY: Valid null-terminated UTF-16 event name.
+        let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide_event.as_ptr()) };
+        if ev.is_null() {
+            return false;
+        }
+        // SAFETY: `ev` is a non-null event handle opened with `EVENT_MODIFY_STATE`.
+        unsafe {
+            let ok = SetEvent(ev) != 0;
+            let _ = CloseHandle(ev);
+            ok
+        }
+    }
+
+    pub fn trim_current_process_working_set() {
+        // SAFETY: Passing `usize::MAX` for both min and max empties cold pages from the current working set.
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
+    pub struct NamedEventWatcher {
+        events: Vec<SendHandle>,
+        stop_event: Option<SendHandle>,
+        listener_thread: Option<JoinHandle<()>>,
+    }
+
+    impl NamedEventWatcher {
+        pub fn spawn(
+            event_names: &[&str],
+            on_signal: Box<dyn Fn(usize) + Send + 'static>,
+        ) -> Result<Self, String> {
+            if event_names.is_empty() {
+                return Err("NamedEventWatcher requires at least one event name".to_string());
+            }
+            let mut events: Vec<SendHandle> = Vec::with_capacity(event_names.len());
+            for name in event_names {
+                let wide = to_wide_null(name);
+                // SAFETY: Creating a named auto-reset Win32 event for cross-process signaling.
+                let ev = unsafe { CreateEventW(null(), 0, 0, wide.as_ptr()) };
+                if ev.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    for prev in events {
+                        prev.close();
+                    }
+                    return Err(format!("CreateEventW({name}) failed: {err}"));
+                }
+                events.push(SendHandle::new(ev));
+            }
+
+            // SAFETY: Creating an unnamed manual-reset Win32 event purely for clean watcher shutdown.
+            let stop_raw = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if stop_raw.is_null() {
+                let err = std::io::Error::last_os_error();
+                for ev in events {
+                    ev.close();
+                }
+                return Err(format!("CreateEventW(stop) failed: {err}"));
+            }
+            let stop_handle = SendHandle::new(stop_raw);
+            let worker_events = events.clone();
+
+            let handle = thread::Builder::new()
+                .name("mechrevo-win-events".to_string())
+                .spawn(move || {
+                    let mut handles: Vec<HANDLE> =
+                        worker_events.iter().map(|h| h.as_raw()).collect();
+                    handles.push(stop_handle.as_raw());
+                    let count = handles.len() as u32;
+                    loop {
+                        // SAFETY: All `HANDLE`s stay open until `Drop` signals `stop_handle` and joins this thread.
+                        let wait_res =
+                            unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) };
+                        if let Some(idx) = wait_res
+                            .checked_sub(WAIT_OBJECT_0)
+                            .map(|v| v as usize)
+                            .filter(|&i| i < worker_events.len())
+                        {
+                            on_signal(idx);
+                        } else {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn NamedEventWatcher thread: {e}"))?;
+
+            Ok(Self {
+                events,
+                stop_event: Some(stop_handle),
+                listener_thread: Some(handle),
+            })
+        }
+    }
+
+    impl Drop for NamedEventWatcher {
+        fn drop(&mut self) {
+            if let Some(stop_handle) = self.stop_event {
+                // SAFETY: `stop_handle` wakes `WaitForMultipleObjects` immediately.
+                unsafe {
+                    let _ = SetEvent(stop_handle.as_raw());
+                }
+            }
+            if let Some(jh) = self.listener_thread.take() {
+                let _ = jh.join();
+            }
+            if let Some(stop_handle) = self.stop_event.take() {
+                stop_handle.close();
+            }
+            for ev in self.events.drain(..) {
+                ev.close();
+            }
+        }
+    }
+
     pub fn notify_existing_instance(
         activate_event_name: &str,
         fallback_window_title: Option<&str>,
@@ -186,20 +309,8 @@ mod platform {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
 
-        if !activate_event_name.is_empty() {
-            let wide_event = to_wide_null(activate_event_name);
-            // SAFETY: Valid null-terminated UTF-16 event name.
-            let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide_event.as_ptr()) };
-            if !ev.is_null() {
-                // SAFETY: `ev` is a non-null event handle opened with `EVENT_MODIFY_STATE`.
-                unsafe {
-                    let ok = SetEvent(ev) != 0;
-                    let _ = CloseHandle(ev);
-                    if ok {
-                        return true;
-                    }
-                }
-            }
+        if signal_named_event(activate_event_name) {
+            return true;
         }
 
         if let Some(title) = fallback_window_title.filter(|t| !t.is_empty()) {
@@ -299,6 +410,12 @@ mod platform {
     ) -> bool {
         false
     }
+
+    pub fn signal_named_event(_event_name: &str) -> bool {
+        false
+    }
+
+    pub fn trim_current_process_working_set() {}
 }
 
 #[cfg(all(not(windows), not(unix)))]
@@ -324,8 +441,16 @@ mod platform {
     ) -> bool {
         false
     }
+
+    pub fn signal_named_event(_event_name: &str) -> bool {
+        false
+    }
+
+    pub fn trim_current_process_working_set() {}
 }
 
+#[cfg(windows)]
+pub use platform::NamedEventWatcher;
 pub use platform::SingleInstanceGuard;
 
 impl SingleInstanceGuard {
@@ -346,6 +471,16 @@ pub fn notify_existing_instance(
 /// Signals the default `mechrevo-gui` instance to restore and foreground its main window.
 pub fn notify_existing_instance_default(fallback_window_title: &str) -> bool {
     notify_existing_instance(DEFAULT_ACTIVATE_EVENT_NAME, Some(fallback_window_title))
+}
+
+/// Signals an arbitrary named Win32 auto-reset event (no-op returning `false` on non-Windows).
+pub fn signal_named_event(event_name: &str) -> bool {
+    platform::signal_named_event(event_name)
+}
+
+/// Asks Windows to trim cold pages from the current process working set.
+pub fn trim_current_process_working_set() {
+    platform::trim_current_process_working_set();
 }
 
 #[cfg(test)]
@@ -443,5 +578,42 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         drop(guard);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_named_event_signal_and_multi_watcher() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let ev0 = format!("Local\\MechrevoTestWatch0_{pid}_{seq}");
+        let ev1 = format!("Local\\MechrevoTestWatch1_{pid}_{seq}");
+
+        let (tx, rx) = mpsc::channel();
+        let watcher = NamedEventWatcher::spawn(
+            &[ev0.as_str(), ev1.as_str()],
+            Box::new(move |idx| {
+                let _ = tx.send(idx);
+            }),
+        )
+        .expect("watcher spawn should succeed");
+
+        assert!(signal_named_event(&ev1), "signaling ev1 must succeed");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("watcher must observe ev1"),
+            1
+        );
+
+        assert!(signal_named_event(&ev0), "signaling ev0 must succeed");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("watcher must observe ev0"),
+            0
+        );
+
+        drop(watcher);
     }
 }

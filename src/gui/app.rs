@@ -24,9 +24,14 @@ use super::components::telemetry::{classify_cpu_temp, classify_gpu_temp, render_
 use super::components::{render_secondary_button, render_section_surface};
 use super::fonts::setup_custom_fonts;
 use super::icons;
-use super::single_instance::SingleInstanceGuard;
+#[cfg(windows)]
+use super::single_instance::{
+    NamedEventWatcher, DEFAULT_PANEL_CLOSE_EVENT_NAME, DEFAULT_QUIT_EVENT_NAME,
+};
+use super::single_instance::{trim_current_process_working_set, SingleInstanceGuard};
 use super::theme;
 use super::tray::{MechrevoTray, TrayCommand, TrayServiceHandle};
+use super::tray_host::{decide_panel_close_action, PanelCloseAction};
 use super::worker::{spawn_worker, IpcAction, IpcResult, WorkerChannels};
 
 const STATUS_MESSAGE_TTL: Duration = Duration::from_secs(5);
@@ -81,6 +86,10 @@ pub struct MechrevoGuiApp {
     main_hwnd: Arc<AtomicIsize>,
     brand_logo: Option<egui::TextureHandle>,
     single_instance: Option<SingleInstanceGuard>,
+    #[cfg(windows)]
+    panel_close_watcher: Option<NamedEventWatcher>,
+    panel_close_from_host: Arc<AtomicBool>,
+    hosted_by_tray: bool,
     pub window_visible: bool,
     minimize_to_tray: bool,
     autostart: bool,
@@ -91,6 +100,7 @@ impl MechrevoGuiApp {
         cc: &eframe::CreationContext<'_>,
         start_minimized: bool,
         mut single_instance: Option<SingleInstanceGuard>,
+        hosted_by_tray: bool,
     ) -> Self {
         // Install egui_extras image and SVG loaders
         egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -114,9 +124,11 @@ impl MechrevoGuiApp {
             cc.egui_ctx.clone(),
             shared_tray.clone(),
             !start_minimized,
+            hosted_by_tray,
         );
 
         let force_quit = Arc::new(AtomicBool::new(false));
+        let panel_close_from_host = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
         let initial_hwnd = super::tray::find_main_window_hwnd(super::MAIN_WINDOW_TITLE);
         #[cfg(windows)]
@@ -127,27 +139,29 @@ impl MechrevoGuiApp {
         let initial_hwnd = 0_isize;
         let main_hwnd = Arc::new(AtomicIsize::new(initial_hwnd));
 
-        let tray = MechrevoTray {
-            active_profile: "balanced".to_string(),
-            fan_boost: false,
-            cpu_temp: None,
-            gpu_temp: None,
-            gpu_d3cold: false,
-            battery_th: Some(80),
-            ac_online: true,
-            tray_tx: tray_tx.clone(),
-            action_tx: action_tx.clone(),
-            is_window_visible: is_window_visible.clone(),
-            force_quit: force_quit.clone(),
-            main_hwnd: main_hwnd.clone(),
-            ctx: cc.egui_ctx.clone(),
-        };
+        if !hosted_by_tray {
+            let tray = MechrevoTray {
+                active_profile: "balanced".to_string(),
+                fan_boost: false,
+                cpu_temp: None,
+                gpu_temp: None,
+                gpu_d3cold: false,
+                battery_th: Some(80),
+                ac_online: true,
+                tray_tx: tray_tx.clone(),
+                action_tx: action_tx.clone(),
+                is_window_visible: is_window_visible.clone(),
+                force_quit: force_quit.clone(),
+                main_hwnd: main_hwnd.clone(),
+                ctx: cc.egui_ctx.clone(),
+            };
 
-        if let Ok(mut guard) = shared_tray.lock() {
-            match TrayServiceHandle::spawn(tray) {
-                Ok(handle) => *guard = Some(handle),
-                Err(e) => {
-                    tracing::warn!("启动系统托盘服务失败 (非致命警告): {}", e);
+            if let Ok(mut guard) = shared_tray.lock() {
+                match TrayServiceHandle::spawn(tray) {
+                    Ok(handle) => *guard = Some(handle),
+                    Err(e) => {
+                        tracing::warn!("启动系统托盘服务失败 (非致命警告): {}", e);
+                    }
                 }
             }
         }
@@ -159,10 +173,12 @@ impl MechrevoGuiApp {
             let tray_tx_for_activate = tray_tx.clone();
             let ctx_for_activate = cc.egui_ctx.clone();
             guard.start_activation_listener(Box::new(move || {
-                if let Ok(tray_guard) = tray_for_activate.lock() {
-                    if let Some(ref handle) = *tray_guard {
-                        handle.request_show_window();
-                        return;
+                if !hosted_by_tray {
+                    if let Ok(tray_guard) = tray_for_activate.lock() {
+                        if let Some(ref handle) = *tray_guard {
+                            handle.request_show_window();
+                            return;
+                        }
                     }
                 }
                 visible_for_activate.store(true, Ordering::Relaxed);
@@ -178,13 +194,51 @@ impl MechrevoGuiApp {
             }));
         }
 
+        #[cfg(windows)]
+        let panel_close_watcher = if hosted_by_tray {
+            let close_from_host = panel_close_from_host.clone();
+            let close_hwnd = main_hwnd.clone();
+            let close_ctx = cc.egui_ctx.clone();
+            NamedEventWatcher::spawn(
+                &[DEFAULT_PANEL_CLOSE_EVENT_NAME],
+                Box::new(move |_| {
+                    close_from_host.store(true, Ordering::Relaxed);
+                    close_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    close_ctx.request_repaint();
+                    let raw = close_hwnd.load(Ordering::Relaxed);
+                    if raw != 0 {
+                        use windows_sys::Win32::Foundation::HWND;
+                        use windows_sys::Win32::UI::WindowsAndMessaging::{
+                            IsIconic, IsWindow, IsWindowVisible, PostMessageW, ShowWindowAsync,
+                            SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE,
+                        };
+                        let hwnd = raw as HWND;
+                        // SAFETY: Validating cached `HWND` with `IsWindow` before posting `WM_CLOSE`.
+                        unsafe {
+                            if IsWindow(hwnd) != 0 {
+                                if IsIconic(hwnd) != 0 {
+                                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                                } else if IsWindowVisible(hwnd) == 0 {
+                                    let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                                }
+                                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                            }
+                        }
+                    }
+                }),
+            )
+            .ok()
+        } else {
+            None
+        };
+
         let display_prefs = DisplayPrefs::load_default();
         if display_prefs.auto_refresh_dc {
             let _ = action_tx.send(IpcAction::FetchPhase2State);
         }
 
         let color_settings = DisplayColorSettings::load_default();
-        if color_settings.enabled {
+        if !hosted_by_tray && color_settings.enabled {
             let _ = action_tx.send(IpcAction::ApplyDisplayColor(color_settings.clone()));
         }
 
@@ -231,6 +285,10 @@ impl MechrevoGuiApp {
             main_hwnd,
             brand_logo,
             single_instance,
+            #[cfg(windows)]
+            panel_close_watcher,
+            panel_close_from_host,
+            hosted_by_tray,
             window_visible: !start_minimized,
             minimize_to_tray: true,
             autostart: is_autostart_enabled(),
@@ -252,10 +310,14 @@ impl MechrevoGuiApp {
             #[cfg(windows)]
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            trim_current_process_working_set();
         }
     }
 
     fn shutdown_tray(&self) {
+        if self.hosted_by_tray {
+            return;
+        }
         color::shutdown_display_color_effects();
         if let Ok(mut guard) = self.tray_handle.lock() {
             if let Some(handle) = guard.take() {
@@ -501,6 +563,10 @@ fn page_header_meta(tab: GuiTab) -> (&'static str, &'static str) {
 impl eframe::App for MechrevoGuiApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.single_instance.take();
+        #[cfg(windows)]
+        {
+            self.panel_close_watcher.take();
+        }
         self.shutdown_tray();
     }
 
@@ -576,7 +642,23 @@ impl eframe::App for MechrevoGuiApp {
 
         // Intercept window close request to minimize to tray unless force-quit was requested from tray/shortcut.
         if ctx.input(|i| i.viewport().close_requested()) {
-            if !self.force_quit.load(Ordering::Relaxed) && self.minimize_to_tray && self.has_tray() {
+            if self.hosted_by_tray {
+                let initiated_from_panel = !self.panel_close_from_host.load(Ordering::Relaxed);
+                match decide_panel_close_action(
+                    initiated_from_panel,
+                    self.minimize_to_tray,
+                    self.force_quit.load(Ordering::Relaxed),
+                ) {
+                    PanelCloseAction::ClosePanelOnly => {}
+                    PanelCloseAction::QuitHostAndPanel => {
+                        #[cfg(windows)]
+                        let _ = super::single_instance::signal_named_event(DEFAULT_QUIT_EVENT_NAME);
+                    }
+                }
+            } else if !self.force_quit.load(Ordering::Relaxed)
+                && self.minimize_to_tray
+                && self.has_tray()
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.set_window_visibility(ctx, false);
             } else {
@@ -587,7 +669,12 @@ impl eframe::App for MechrevoGuiApp {
         // Global Ctrl+Q shortcut to cleanly exit application
         if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Q)) {
             self.force_quit.store(true, Ordering::Relaxed);
-            self.shutdown_tray();
+            if self.hosted_by_tray {
+                #[cfg(windows)]
+                let _ = super::single_instance::signal_named_event(DEFAULT_QUIT_EVENT_NAME);
+            } else {
+                self.shutdown_tray();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 

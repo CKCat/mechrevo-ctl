@@ -299,6 +299,7 @@ pub fn spawn_worker(
     ctx: egui::Context,
     tray_handle: Arc<Mutex<Option<TrayServiceHandle>>>,
     initial_visible: bool,
+    hosted_by_tray: bool,
 ) -> WorkerChannels {
     let (action_tx, action_rx) = channel::<IpcAction>();
     let (result_tx, result_rx) = channel::<IpcResult>();
@@ -567,9 +568,29 @@ pub fn spawn_worker(
                         wake_ui();
                     }
                     IpcAction::ApplyDisplayColor(settings) => {
-                        match color::apply_display_color(&settings) {
-                            Ok(()) => {
+                        let applied = if hosted_by_tray && cfg!(windows) {
+                            match settings.save_default() {
+                                Ok(()) => {
+                                    if super::single_instance::signal_named_event(
+                                        super::single_instance::DEFAULT_COLOR_SYNC_EVENT_NAME,
+                                    ) {
+                                        Ok(())
+                                    } else {
+                                        color::apply_display_color(&settings)
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            let res = color::apply_display_color(&settings);
+                            if res.is_ok() {
                                 let _ = settings.save_default();
+                            }
+                            res
+                        };
+
+                        match applied {
+                            Ok(()) => {
                                 let msg = if settings.enabled {
                                     format!("Display color applied: {}", settings.preset)
                                 } else {
