@@ -4,12 +4,14 @@ pub mod color;
 pub mod devices;
 pub mod display;
 pub mod ec_transport;
+pub mod nvml;
 pub mod power;
 pub mod sysinfo;
 pub mod uefi;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Mutex;
 
 use crate::backend::{
     HardwareBackend, HardwareSwitch, HardwareSwitchesState, MuxMode, SystemHardwareInfo,
@@ -20,13 +22,14 @@ use crate::core::platform::ProfileApplyResult;
 use crate::daemon::SystemInfoReport;
 use crate::error::{MechrevoError, Result};
 use crate::probe::{
-    BatteryHealthMode, EcDecodedStatus, EcPerformanceMode, SmapcTable, EC_ADDR_BAT_LIMIT_DOWN,
+    BatteryHealthMode, EcDecodedStatus, EcPerformanceMode, EC_ADDR_BAT_LIMIT_DOWN,
     EC_ADDR_BAT_LIMIT_UP, EC_ADDR_BAT_RSOC, EC_ADDR_BIOS_OEM_BYTE, EC_ADDR_CPU_FAN_RPM_HI,
-    EC_ADDR_CPU_FAN_RPM_LO, EC_ADDR_ESHUTTER, EC_ADDR_FAN_CTRL, EC_ADDR_FAN_L_DUTY,
-    EC_ADDR_FAN_R_DUTY, EC_ADDR_GPU_FAN_RPM_HI, EC_ADDR_GPU_FAN_RPM_LO, EC_ADDR_OEM_BYTE3,
-    EC_ADDR_OEM_BYTE4, EC_ADDR_OEM_BYTE9, EC_ADDR_SINGLE_KBL, EC_ADDR_STATUS_BYTE,
-    EC_ADDR_TRIGGER_BYTE,
+    EC_ADDR_CPU_FAN_RPM_LO, EC_ADDR_ESHUTTER, EC_ADDR_FAN_CTRL, EC_ADDR_GPU_FAN_RPM_HI,
+    EC_ADDR_GPU_FAN_RPM_LO, EC_ADDR_OEM_BYTE3, EC_ADDR_OEM_BYTE4, EC_ADDR_OEM_BYTE9,
+    EC_ADDR_SINGLE_KBL, EC_ADDR_STATUS_BYTE, EC_ADDR_TRIGGER_BYTE,
 };
+#[cfg(test)]
+use crate::probe::{EC_ADDR_FAN_L_DUTY, EC_ADDR_FAN_R_DUTY};
 
 use devices::{UnavailableWinDeviceOps, WinDeviceOps};
 use ec_transport::EcTransport;
@@ -41,6 +44,8 @@ use power::LiveWinPlatformOps;
 #[cfg(windows)]
 use uefi::LiveNvramStore;
 
+// Minimal set of EC registers actually consumed by `SystemInfoReport`.
+// Unused registers (`0x075B`, `0x075C`, `0x07D0`) and fallback-only `0x04AB` are omitted.
 const STATUS_EC_ADDRS: &[u16] = &[
     EC_ADDR_FAN_CTRL,
     EC_ADDR_OEM_BYTE9,
@@ -48,12 +53,8 @@ const STATUS_EC_ADDRS: &[u16] = &[
     EC_ADDR_CPU_FAN_RPM_LO,
     EC_ADDR_GPU_FAN_RPM_LO,
     EC_ADDR_GPU_FAN_RPM_HI,
-    EC_ADDR_FAN_L_DUTY,
-    EC_ADDR_FAN_R_DUTY,
     EC_ADDR_OEM_BYTE4,
     EC_ADDR_BAT_LIMIT_UP,
-    EC_ADDR_BAT_LIMIT_DOWN,
-    EC_ADDR_BAT_RSOC,
     EC_ADDR_SINGLE_KBL,
 ];
 
@@ -62,6 +63,7 @@ pub struct WindowsBackend<T: EcTransport, P: WinPlatformOps> {
     platform: P,
     nvram: Box<dyn NvramStore>,
     devices: Box<dyn WinDeviceOps>,
+    smapc_pl_cache: Mutex<Option<(EcPerformanceMode, f64, f64)>>,
 }
 
 #[cfg(windows)]
@@ -98,6 +100,35 @@ impl<T: EcTransport, P: WinPlatformOps> WindowsBackend<T, P> {
             platform,
             nvram,
             devices,
+            smapc_pl_cache: Mutex::new(None),
+        }
+    }
+
+    fn read_cached_smapc_power_limits(
+        &self,
+        mode: Option<EcPerformanceMode>,
+    ) -> (Option<f64>, Option<f64>) {
+        if let Some(m) = mode {
+            if let Ok(guard) = self.smapc_pl_cache.lock() {
+                if let Some((cached_mode, pl1, pl2)) = *guard {
+                    if cached_mode == m {
+                        return (Some(pl1), Some(pl2));
+                    }
+                }
+            }
+        }
+        match self.ec.read_smapc_power_limits() {
+            Ok((raw_pl1, raw_pl2)) => {
+                let pl1 = f64::from(raw_pl1);
+                let pl2 = f64::from(raw_pl2);
+                if let Some(m) = mode {
+                    if let Ok(mut guard) = self.smapc_pl_cache.lock() {
+                        *guard = Some((m, pl1, pl2));
+                    }
+                }
+                (Some(pl1), Some(pl2))
+            }
+            Err(_) => (None, None),
         }
     }
 
@@ -192,6 +223,11 @@ impl<T: EcTransport, P: WinPlatformOps> HardwareBackend for WindowsBackend<T, P>
         let r7a5 = self.ec.read_ec(EC_ADDR_OEM_BYTE3)?;
         self.ec
             .write_ec(EC_ADDR_OEM_BYTE3, (r7a5 & !0x03) | led_bits)?;
+
+        // Invalidate cached SMAPCTable PL1/PL2 so the next telemetry read reflects the new mode.
+        if let Ok(mut guard) = self.smapc_pl_cache.lock() {
+            *guard = None;
+        }
 
         // 4. Notify Windows Power Mode Overlay scheme (best-effort).
         if let Err(e) = self.platform.set_power_overlay(&profile.name) {
@@ -385,11 +421,6 @@ impl<T: EcTransport, P: WinPlatformOps> HardwareBackend for WindowsBackend<T, P>
     fn get_system_status_info(&self, active_profile: &str) -> SystemInfoReport {
         let regs = self.read_ec_snapshot();
         let decoded = EcDecodedStatus::from_registers(&regs);
-        let smapc = self
-            .ec
-            .read_smapc_table()
-            .ok()
-            .and_then(|raw| SmapcTable::from_bytes(&raw));
 
         let detected_profile = decoded
             .mode
@@ -397,10 +428,7 @@ impl<T: EcTransport, P: WinPlatformOps> HardwareBackend for WindowsBackend<T, P>
             .unwrap_or_else(|| active_profile.to_string());
         let acpi_profile = decoded.mode.map(|m| Self::profile_slug(m, active_profile));
 
-        let (cpu_pl1_w, cpu_pl2_w) = match smapc {
-            Some(table) => (Some(f64::from(table.pl1_w)), Some(f64::from(table.pl2_w))),
-            None => (None, None),
-        };
+        let (cpu_pl1_w, cpu_pl2_w) = self.read_cached_smapc_power_limits(decoded.mode);
 
         let (gpu_name, gpu_power_w, gpu_temp_c, gpu_d3cold, gpu_dynamic_boost) =
             match self.platform.gpu_info() {
@@ -425,7 +453,7 @@ impl<T: EcTransport, P: WinPlatformOps> HardwareBackend for WindowsBackend<T, P>
         let battery_percent = power
             .as_ref()
             .and_then(|p| p.battery_percent)
-            .or_else(|| decoded.battery_rsoc.map(u32::from));
+            .or_else(|| self.ec.read_ec(EC_ADDR_BAT_RSOC).ok().map(u32::from));
         let battery_status = power.as_ref().map(|p| p.battery_status.clone());
         let ac_online = power.map(|p| p.ac_online).unwrap_or(true);
         let battery_threshold = Self::battery_threshold_from_regs(&regs);
@@ -551,8 +579,10 @@ impl<T: EcTransport, P: WinPlatformOps> HardwareBackend for WindowsBackend<T, P>
             }
             HardwareSwitch::Camera => {
                 let r727 = self.ec.read_ec(EC_ADDR_ESHUTTER)?;
-                // Preserve bits [7:5] and [2:0]; trigger bits [4:3] per Uniwill E-Shutter protocol (0x18=ON, 0x10=OFF).
-                let bits = if enable { 0x18u8 } else { 0x10u8 };
+                // Preserve bits [7:5] and [2:0].
+                // Bit 4 = 1 triggers E-Shutter update; bit 3 matches `get_switches()` polarity:
+                // 0 = camera enabled (0x10), 1 = camera disabled/shutter closed (0x18).
+                let bits = if enable { 0x10u8 } else { 0x18u8 };
                 self.ec
                     .write_ec(EC_ADDR_ESHUTTER, (r727 & 0xE7) | bits)?;
                 if let Err(e) = self.devices.sync_camera_pnp(enable) {
@@ -954,10 +984,13 @@ mod tests {
         assert_eq!(backend.ec.reg(EC_ADDR_OEM_BYTE4), 0x28);
 
         // 6. Camera E-Shutter (0x0727 bits [4:3] preserving bit 5)
+        // Must match read polarity: bit3 == 0 => enabled, bit3 == 1 => disabled.
         backend.set_switch(HardwareSwitch::Camera, false).unwrap();
-        assert_eq!(backend.ec.reg(EC_ADDR_ESHUTTER), 0x30);
-        backend.set_switch(HardwareSwitch::Camera, true).unwrap();
         assert_eq!(backend.ec.reg(EC_ADDR_ESHUTTER), 0x38);
+        assert_eq!(backend.get_switches().camera, Some(false));
+        backend.set_switch(HardwareSwitch::Camera, true).unwrap();
+        assert_eq!(backend.ec.reg(EC_ADDR_ESHUTTER), 0x30);
+        assert_eq!(backend.get_switches().camera, Some(true));
 
         // 7. WiFi / Bluetooth mock device toggles
         backend.set_switch(HardwareSwitch::Wifi, false).unwrap();
@@ -965,5 +998,61 @@ mod tests {
         let updated = backend.get_switches();
         assert_eq!(updated.wifi, Some(false));
         assert_eq!(updated.bluetooth, Some(false));
+    }
+
+    #[test]
+    fn test_windows_status_info_caches_smapc_and_trims_ec_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingEc {
+            inner: MockEcTransport,
+            ec_reads: AtomicUsize,
+            smapc_reads: AtomicUsize,
+        }
+
+        impl EcTransport for CountingEc {
+            fn read_ec(&self, addr: u16) -> Result<u8> {
+                self.ec_reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_ec(addr)
+            }
+
+            fn write_ec(&self, addr: u16, value: u8) -> Result<()> {
+                self.inner.write_ec(addr, value)
+            }
+
+            fn read_smapc_table(&self) -> Result<[u8; 12]> {
+                self.smapc_reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read_smapc_table()
+            }
+
+            fn read_smapc_power_limits(&self) -> Result<(u8, u8)> {
+                self.smapc_reads.fetch_add(1, Ordering::Relaxed);
+                let t = self.inner.read_smapc_table()?;
+                Ok((t[0], t[1]))
+            }
+        }
+
+        let ec = CountingEc {
+            inner: MockEcTransport::with_gm6iq0c_snapshot(),
+            ec_reads: AtomicUsize::new(0),
+            smapc_reads: AtomicUsize::new(0),
+        };
+        let backend = WindowsBackend::new(ec, MockWinPlatformOps::default());
+
+        let first = backend.get_system_status_info("balanced");
+        assert_eq!(first.cpu_pl1_w, Some(140.0));
+        assert_eq!(first.cpu_pl2_w, Some(165.0));
+        assert_eq!(backend.ec.ec_reads.load(Ordering::Relaxed), 9);
+        assert_eq!(backend.ec.smapc_reads.load(Ordering::Relaxed), 1);
+
+        // Steady-state second poll must hit SMAPCTable cache (0 extra SMAPCTable reads).
+        let _ = backend.get_system_status_info("turbo");
+        assert_eq!(backend.ec.ec_reads.load(Ordering::Relaxed), 18);
+        assert_eq!(backend.ec.smapc_reads.load(Ordering::Relaxed), 1);
+
+        // Profile change invalidates cache so next poll re-reads SMAPCTable once.
+        backend.apply_profile("office").unwrap();
+        let _ = backend.get_system_status_info("office");
+        assert_eq!(backend.ec.smapc_reads.load(Ordering::Relaxed), 2);
     }
 }

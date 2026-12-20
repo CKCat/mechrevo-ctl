@@ -22,6 +22,7 @@ pub trait WinPlatformOps: Send + Sync {
 #[cfg(windows)]
 mod win_ops {
     use std::ptr::{null, null_mut};
+    use std::sync::{Mutex, OnceLock};
 
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
@@ -41,7 +42,8 @@ mod win_ops {
         SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
     };
 
-    use crate::core::gpu::{GpuInfo, NvidiaSmiDriver};
+    use crate::backend::windows::nvml::query_windows_gpu_info;
+    use crate::core::gpu::GpuInfo;
     use crate::error::{MechrevoError, Result};
 
     use super::{WinPlatformOps, WinPowerSnapshot};
@@ -119,6 +121,118 @@ mod win_ops {
                     CloseServiceHandle(self.0);
                 }
             }
+        }
+    }
+
+    struct CachedPdhQuery {
+        query: OwnedPdhQuery,
+        counter: isize,
+    }
+
+    // SAFETY: Access to `CachedPdhQuery` is serialized under a global `Mutex`.
+    unsafe impl Send for CachedPdhQuery {}
+
+    static PDH_THERMAL: OnceLock<Mutex<Option<CachedPdhQuery>>> = OnceLock::new();
+    static CHASSIS_NAME: OnceLock<String> = OnceLock::new();
+
+    impl CachedPdhQuery {
+        fn open() -> Option<Self> {
+            let mut query: isize = 0;
+            // SAFETY: `query` receives valid PDH query handle; owned by `OwnedPdhQuery`.
+            let open_status = unsafe { PdhOpenQueryW(null(), 0, &raw mut query) };
+            if open_status != 0 || query == 0 {
+                return None;
+            }
+            let owned = OwnedPdhQuery(query);
+
+            let candidates = [
+                r"\Thermal Zone Information(\_TZ.TZ00)\Temperature",
+                r"\Thermal Zone Information(\_SB.ECTZ)\Temperature",
+            ];
+            let mut counter: isize = 0;
+            for path in candidates {
+                let wide_path = to_wide_null(path);
+                // SAFETY: `owned.0` is open and `wide_path` is null-terminated UTF-16.
+                if unsafe { PdhAddEnglishCounterW(owned.0, wide_path.as_ptr(), 0, &raw mut counter) }
+                    == 0
+                {
+                    return Some(Self {
+                        query: owned,
+                        counter,
+                    });
+                }
+            }
+            None
+        }
+
+        fn sample_celsius(&self) -> Option<i32> {
+            // SAFETY: `self.query.0` has an active counter registered on open.
+            if unsafe { PdhCollectQueryData(self.query.0) } != 0 {
+                return None;
+            }
+            // SAFETY: `PDH_FMT_COUNTERVALUE` is a POD C union.
+            let mut value: PDH_FMT_COUNTERVALUE = unsafe { std::mem::zeroed() };
+            // SAFETY: `self.counter` belongs to `self.query.0`.
+            if unsafe {
+                PdhGetFormattedCounterValue(self.counter, PDH_FMT_LONG, null_mut(), &raw mut value)
+            } != 0
+            {
+                return None;
+            }
+            // SAFETY: Reading `longValue` after requesting `PDH_FMT_LONG`.
+            let kelvin = unsafe { value.Anonymous.longValue };
+            if (250..=420).contains(&kelvin) {
+                Some(kelvin - 273)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn read_chassis_name_from_registry() -> String {
+        let subkey = to_wide_null(r"HARDWARE\DESCRIPTION\System\BIOS");
+        let mut hkey: HKEY = null_mut();
+        // SAFETY: `subkey` is null-terminated UTF-16; `hkey` is closed by `OwnedHkey`.
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &raw mut hkey,
+            )
+        };
+        if open_res != ERROR_SUCCESS || hkey.is_null() {
+            return "MECHREVO Laptop".to_string();
+        }
+        let _key_guard = OwnedHkey(hkey);
+
+        let value_name = to_wide_null("SystemProductName");
+        let mut value_type: u32 = 0;
+        let mut buf = [0u16; 128];
+        let mut byte_len = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: `buf` provides `byte_len` bytes of storage for the UTF-16 string query.
+        let query_res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                null(),
+                &raw mut value_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &raw mut byte_len,
+            )
+        };
+        if query_res != ERROR_SUCCESS || value_type != REG_SZ {
+            return "MECHREVO Laptop".to_string();
+        }
+
+        let word_len = (byte_len as usize / 2).min(buf.len());
+        let decoded = String::from_utf16_lossy(&buf[..word_len]);
+        let trimmed = decoded.trim_end_matches('\0').trim();
+        if trimmed.is_empty() {
+            "MECHREVO Laptop".to_string()
+        } else {
+            trimmed.to_string()
         }
     }
 
@@ -211,113 +325,27 @@ mod win_ops {
         }
 
         fn cpu_temp_c(&self) -> Option<i32> {
-            let mut query: isize = 0;
-            // SAFETY: `query` receives valid PDH query handle; cleaned up via `OwnedPdhQuery`.
-            let open_status = unsafe { PdhOpenQueryW(null(), 0, &raw mut query) };
-            if open_status != 0 || query == 0 {
-                return None;
+            let slot = PDH_THERMAL.get_or_init(|| Mutex::new(None));
+            let mut guard = slot.lock().ok()?;
+            if guard.is_none() {
+                *guard = CachedPdhQuery::open();
             }
-            let _query_guard = OwnedPdhQuery(query);
-
-            let candidates = [
-                r"\Thermal Zone Information(\_TZ.TZ00)\Temperature",
-                r"\Thermal Zone Information(\_SB.ECTZ)\Temperature",
-            ];
-
-            let mut counter: isize = 0;
-            let mut added = false;
-            for path in candidates {
-                let wide_path = to_wide_null(path);
-                // SAFETY: `query` is open and `wide_path` is null-terminated UTF-16.
-                if unsafe { PdhAddEnglishCounterW(query, wide_path.as_ptr(), 0, &raw mut counter) }
-                    == 0
-                {
-                    added = true;
-                    break;
-                }
+            let sample = guard.as_ref()?.sample_celsius();
+            if sample.is_none() {
+                // Drop handle so the next poll re-initializes if the counter became invalid.
+                *guard = None;
             }
-            if !added {
-                return None;
-            }
-
-            // SAFETY: `query` has an active counter added above.
-            if unsafe { PdhCollectQueryData(query) } != 0 {
-                return None;
-            }
-
-            let mut value: PDH_FMT_COUNTERVALUE = unsafe { std::mem::zeroed() };
-            // SAFETY: `counter` belongs to `query` and `value` is initialized zeroed memory.
-            if unsafe {
-                PdhGetFormattedCounterValue(counter, PDH_FMT_LONG, null_mut(), &raw mut value)
-            } != 0
-            {
-                return None;
-            }
-
-            // SAFETY: Reading `longValue` after requesting `PDH_FMT_LONG`.
-            let kelvin = unsafe { value.Anonymous.longValue };
-            if (250..=420).contains(&kelvin) {
-                Some(kelvin - 273)
-            } else {
-                None
-            }
+            sample
         }
 
         fn chassis_name(&self) -> String {
-            let subkey = to_wide_null(r"HARDWARE\DESCRIPTION\System\BIOS");
-            let mut hkey: HKEY = null_mut();
-            // SAFETY: `subkey` is null-terminated UTF-16; `hkey` is closed by `OwnedHkey`.
-            let open_res = unsafe {
-                RegOpenKeyExW(
-                    HKEY_LOCAL_MACHINE,
-                    subkey.as_ptr(),
-                    0,
-                    KEY_READ,
-                    &raw mut hkey,
-                )
-            };
-            if open_res != ERROR_SUCCESS || hkey.is_null() {
-                return "MECHREVO Laptop".to_string();
-            }
-            let _key_guard = OwnedHkey(hkey);
-
-            let value_name = to_wide_null("SystemProductName");
-            let mut value_type: u32 = 0;
-            let mut buf = [0u16; 128];
-            let mut byte_len = std::mem::size_of_val(&buf) as u32;
-            // SAFETY: `buf` provides `byte_len` bytes of storage for the UTF-16 string query.
-            let query_res = unsafe {
-                RegQueryValueExW(
-                    hkey,
-                    value_name.as_ptr(),
-                    null(),
-                    &raw mut value_type,
-                    buf.as_mut_ptr().cast::<u8>(),
-                    &raw mut byte_len,
-                )
-            };
-            if query_res != ERROR_SUCCESS || value_type != REG_SZ {
-                return "MECHREVO Laptop".to_string();
-            }
-
-            let word_len = (byte_len as usize / 2).min(buf.len());
-            let decoded = String::from_utf16_lossy(&buf[..word_len]);
-            let trimmed = decoded.trim_end_matches('\0').trim();
-            if trimmed.is_empty() {
-                "MECHREVO Laptop".to_string()
-            } else {
-                trimmed.to_string()
-            }
+            CHASSIS_NAME
+                .get_or_init(read_chassis_name_from_registry)
+                .clone()
         }
 
         fn gpu_info(&self) -> Result<GpuInfo> {
-            let driver = NvidiaSmiDriver::default();
-            if !driver.is_available() {
-                return Err(MechrevoError::HardwareInterface(
-                    "NVIDIA GPU or nvidia-smi not available".to_string(),
-                ));
-            }
-            driver.get_gpu_info()
+            query_windows_gpu_info()
         }
     }
 

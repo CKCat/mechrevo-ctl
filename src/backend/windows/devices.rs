@@ -428,10 +428,27 @@ mod win_dev {
 
         fn sync_camera_pnp(&self, enable: bool) -> Result<()> {
             let ids = enum_class_device_ids(CLASS_GUID_CAMERA)?;
-            for id in ids {
-                set_devnode_enabled(&id, enable)?;
+            if ids.is_empty() {
+                return Ok(());
             }
-            Ok(())
+            let mut applied = 0usize;
+            let mut last_err = None;
+            for id in ids {
+                match set_devnode_enabled(&id, enable) {
+                    Ok(()) => applied += 1,
+                    Err(e) => {
+                        tracing::debug!("Skipping camera devnode '{id}': {e}");
+                        last_err = Some(e);
+                    }
+                }
+            }
+            if applied > 0 {
+                Ok(())
+            } else if let Some(err) = last_err {
+                Err(err)
+            } else {
+                Ok(())
+            }
         }
     }
 

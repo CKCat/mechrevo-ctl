@@ -214,13 +214,10 @@ impl DisplayColorSettings {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&self.clamped()).map_err(|e| {
             MechrevoError::HardwareInterface(format!("Failed to serialize color settings: {e}"))
         })?;
-        std::fs::write(path, json)?;
+        crate::config::atomic_write_file(path, json.as_bytes())?;
         Ok(())
     }
 
@@ -777,7 +774,7 @@ mod win_color {
             )));
         }
 
-        // SAFETY: Sets `file_name` as the per-user default ICC profile for the primary monitor.
+        // SAFETY: Sets `file_name` (or full path fallback) as the per-user default ICC profile for the primary monitor.
         let set_ok = unsafe {
             WcsSetDefaultColorProfile(
                 WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
@@ -794,6 +791,22 @@ mod win_color {
                     CPST_RGB_WORKING_SPACE,
                     0,
                     name_w.as_ptr(),
+                ) != FALSE
+                || WcsSetDefaultColorProfile(
+                    WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                    dev_w.as_ptr(),
+                    CPT_ICC,
+                    CPST_NONE,
+                    0,
+                    full_w.as_ptr(),
+                ) != FALSE
+                || WcsSetDefaultColorProfile(
+                    WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
+                    dev_w.as_ptr(),
+                    CPT_ICC,
+                    CPST_RGB_WORKING_SPACE,
+                    0,
+                    full_w.as_ptr(),
                 ) != FALSE
         };
         if !set_ok {

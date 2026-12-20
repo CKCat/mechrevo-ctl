@@ -83,7 +83,7 @@ mod win_sysinfo {
         RegQueryValueExW,
     };
     use windows_sys::Win32::System::SystemInformation::{
-        GetLogicalProcessorInformationEx, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+        GROUP_AFFINITY, GetLogicalProcessorInformationEx, GlobalMemoryStatusEx, MEMORYSTATUSEX,
         RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
     };
 
@@ -270,13 +270,16 @@ mod win_sysinfo {
                 );
                 let groups = usize::from(group_count);
                 let base_mask_offset = offset + 32; // Header (8B) + Flags/EfficiencyClass/Reserved(22B) + GroupCount(2B)
+                let ga_stride = std::mem::size_of::<GROUP_AFFINITY>();
+                let mask_len = std::mem::size_of::<usize>();
                 for g in 0..groups {
-                    let mask_pos = base_mask_offset + g * 16; // GROUP_AFFINITY is 16 bytes on 64-bit Windows
-                    if mask_pos + 8 <= offset + entry_size {
-                        let mask_bytes: [u8; 8] = buf[mask_pos..mask_pos + 8]
-                            .try_into()
-                            .unwrap_or([0; 8]);
-                        let mask = usize::from_ne_bytes(mask_bytes);
+                    let mask_pos = base_mask_offset + g * ga_stride;
+                    if mask_pos + mask_len <= offset + entry_size {
+                        let mask = usize::from_ne_bytes(
+                            buf[mask_pos..mask_pos + mask_len]
+                                .try_into()
+                                .unwrap_or([0; std::mem::size_of::<usize>()]),
+                        );
                         logical_processors = logical_processors.saturating_add(mask.count_ones());
                     }
                 }
@@ -332,6 +335,9 @@ mod win_sysinfo {
     }
 
     fn query_nvidia_clocks() -> Option<(u32, u32)> {
+        if let Some(clocks) = crate::backend::windows::nvml::query_windows_gpu_clocks() {
+            return Some(clocks);
+        }
         let output = Command::new("nvidia-smi")
             .args([
                 "--query-gpu=clocks.gr,clocks.mem",
