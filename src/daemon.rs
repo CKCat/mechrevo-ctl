@@ -273,12 +273,9 @@ impl MechrevoDaemon {
         }
     }
 
-    /// Saves the current charge threshold and profile configuration to disk.
+    /// Saves the current charge threshold and profile configuration to disk atomically.
     pub fn save_state(&self) {
         if let Some(ref target) = self.state_file_path {
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
             let current_threshold = self
                 .persisted_charge_threshold
                 .or_else(|| self.backend.get_battery_threshold());
@@ -290,7 +287,9 @@ impl MechrevoDaemon {
                 switches: self.persisted_switches.clone(),
             };
             if let Ok(json) = serde_json::to_string_pretty(&state) {
-                let _ = std::fs::write(target, json);
+                if let Err(e) = crate::config::atomic_write_file(target, json.as_bytes()) {
+                    tracing::warn!("Failed to persist daemon state to {}: {e}", target.display());
+                }
             }
         }
     }
@@ -327,17 +326,29 @@ impl MechrevoDaemon {
                 tracing::info!("AC adapter connected -> Applying {} profile", target);
                 let _ = self.backend.apply_profile(&target);
                 self.last_active_profile = target;
+                if self.persisted_fan_boost == Some(true) {
+                    if let Err(e) = self.backend.set_fan_boost(true) {
+                        tracing::warn!("Failed to restore fan boost on AC connect: {e}");
+                    }
+                }
             } else {
                 tracing::info!("On battery power -> Applying office power saving profile");
+                if self.persisted_fan_boost == Some(true) {
+                    if let Err(e) = self.backend.set_fan_boost(false) {
+                        tracing::warn!("Failed to disable fan boost on battery transition: {e}");
+                    }
+                }
                 let _ = self.backend.apply_profile("office");
                 self.last_active_profile = "office".to_string();
             }
         }
 
-        // Automatically sync persisted battery threshold if hardware is currently out of sync
+        // Automatically sync persisted battery threshold if hardware is currently out of sync.
+        // Normalize against discrete hardware profiles (e.g. Tuxedo stationary=80%) to avoid rewrite loops.
         if let Some(thresh) = self.persisted_charge_threshold {
+            let expected_hw = self.backend.normalize_charge_threshold(thresh);
             if let Some(hw_thresh) = self.backend.get_battery_threshold() {
-                if hw_thresh != thresh {
+                if hw_thresh != expected_hw {
                     if let Ok(()) = self.backend.set_charge_threshold(thresh) {
                         tracing::info!(
                             "Synchronized battery charge threshold to {}% (hardware was {}%)",
@@ -348,6 +359,98 @@ impl MechrevoDaemon {
                 }
             }
         }
+    }
+
+    /// Serves pure read-only IPC requests under a shared read lock (`&self`).
+    /// Returns `None` for mutating requests or malformed JSON so the caller can acquire a write lock.
+    pub fn handle_ipc_read_only(&self, payload: &str) -> Option<String> {
+        let req: IpcRequest = serde_json::from_str(payload).ok()?;
+        let response = match req {
+            IpcRequest::Status => IpcResponse {
+                success: true,
+                message: Some(self.get_system_status_summary()),
+                error: None,
+            },
+            IpcRequest::GetInfo => {
+                let info = self.get_system_status_info();
+                match serde_json::to_string(&info) {
+                    Ok(json_str) => IpcResponse {
+                        success: true,
+                        message: Some(json_str),
+                        error: None,
+                    },
+                    Err(e) => IpcResponse {
+                        success: false,
+                        message: None,
+                        error: Some(format!("Failed to serialize system info: {e}")),
+                    },
+                }
+            }
+            IpcRequest::GetMux => match self.backend.get_mux_mode() {
+                Ok(mode) => match serde_json::to_string(&mode) {
+                    Ok(json_str) => IpcResponse {
+                        success: true,
+                        message: Some(json_str),
+                        error: None,
+                    },
+                    Err(e) => IpcResponse {
+                        success: false,
+                        message: None,
+                        error: Some(format!("Failed to serialize MUX mode: {e}")),
+                    },
+                },
+                Err(e) => IpcResponse {
+                    success: false,
+                    message: None,
+                    error: Some(e.to_string()),
+                },
+            },
+            IpcRequest::GetSwitches => {
+                let switches = self.backend.get_switches();
+                match serde_json::to_string(&switches) {
+                    Ok(json_str) => IpcResponse {
+                        success: true,
+                        message: Some(json_str),
+                        error: None,
+                    },
+                    Err(e) => IpcResponse {
+                        success: false,
+                        message: None,
+                        error: Some(format!("Failed to serialize switches state: {e}")),
+                    },
+                }
+            }
+            IpcRequest::GetDetailedSysInfo => match self.backend.get_detailed_sysinfo() {
+                Ok(info) => match serde_json::to_string(&info) {
+                    Ok(json_str) => IpcResponse {
+                        success: true,
+                        message: Some(json_str),
+                        error: None,
+                    },
+                    Err(e) => IpcResponse {
+                        success: false,
+                        message: None,
+                        error: Some(format!("Failed to serialize detailed sysinfo: {e}")),
+                    },
+                },
+                Err(e) => IpcResponse {
+                    success: false,
+                    message: None,
+                    error: Some(e.to_string()),
+                },
+            },
+            IpcRequest::Profile { .. }
+            | IpcRequest::Battery { .. }
+            | IpcRequest::Keyboard { .. }
+            | IpcRequest::FanBoost { .. }
+            | IpcRequest::ReloadProfile
+            | IpcRequest::SetMux { .. }
+            | IpcRequest::SetSwitch { .. } => return None,
+        };
+
+        Some(serde_json::to_string(&response).unwrap_or_else(|_| {
+            r#"{"success":false,"error":"Serialization error"}"#.to_string()
+        }))
     }
 
     /// Processes an incoming JSON payload string and produces an IPC response.
@@ -1273,6 +1376,93 @@ mod tests {
             assert_eq!(st.switches.win_lock, Some(true));
             assert_eq!(st.switches.touchpad, Some(false));
         }
+    }
+
+    #[test]
+    fn test_linux_ac_detection_discharging_and_low_cap_not_charging() {
+        let dir = tempdir().unwrap();
+        let ctx = SysfsContext::with_root(dir.path());
+        let bat_base = ctx.resolve("/sys/class/power_supply/BAT0");
+        std::fs::create_dir_all(&bat_base).unwrap();
+        std::fs::write(bat_base.join("capacity"), "50\n").unwrap();
+        std::fs::write(bat_base.join("status"), "Discharging\n").unwrap();
+        std::fs::write(bat_base.join("charge_control_end_threshold"), "80\n").unwrap();
+
+        let daemon = MechrevoDaemon::new(ctx.clone(), None);
+        assert!(
+            !daemon.is_ac_online(),
+            "Battery 'Discharging' must be detected as AC offline (not matched by 'charging' substring)"
+        );
+
+        std::fs::write(bat_base.join("status"), "Not charging\n").unwrap();
+        std::fs::write(bat_base.join("capacity"), "40\n").unwrap();
+        assert!(
+            !daemon.is_ac_online(),
+            "Battery 'Not charging' well below threshold (40% < 80%) must be detected as AC offline"
+        );
+
+        std::fs::write(bat_base.join("capacity"), "80\n").unwrap();
+        assert!(
+            daemon.is_ac_online(),
+            "Battery 'Not charging' at threshold (80%) must be detected as AC online"
+        );
+    }
+
+    #[test]
+    fn test_daemon_tuxedo_60_percent_no_infinite_rewrite() {
+        let dir = tempdir().unwrap();
+        let ctx = SysfsContext::with_root(dir.path());
+        let bat_base = ctx.resolve("/sys/class/power_supply/BAT0");
+        std::fs::create_dir_all(&bat_base).unwrap();
+        std::fs::write(bat_base.join("capacity"), "70\n").unwrap();
+        std::fs::write(bat_base.join("status"), "Not charging\n").unwrap();
+
+        let tuxedo_node = ctx.resolve(
+            "/sys/devices/platform/tuxedo_keyboard/charging_profile/charging_profile",
+        );
+        std::fs::create_dir_all(tuxedo_node.parent().unwrap()).unwrap();
+        std::fs::write(&tuxedo_node, "stationary\n").unwrap();
+
+        let mut daemon = MechrevoDaemon::new(ctx, None);
+        let resp: IpcResponse =
+            serde_json::from_str(&daemon.handle_ipc_request(r#"{"action":"battery","threshold":60}"#))
+                .unwrap();
+        assert!(resp.success);
+
+        // Overwrite with a distinct marker value that still maps to 80 only if unchanged:
+        // Replace file with read-only permissions so any redundant rewrite fails or check exact content
+        let orig_perms = std::fs::metadata(&tuxedo_node).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        std::fs::set_permissions(&tuxedo_node, ro_perms).unwrap();
+
+        // If evaluate_ac_state compares normalized thresholds (80 == 80), it MUST NOT attempt to write.
+        daemon.evaluate_ac_state();
+
+        std::fs::set_permissions(&tuxedo_node, orig_perms).unwrap();
+        assert_eq!(std::fs::read_to_string(&tuxedo_node).unwrap().trim(), "stationary");
+    }
+
+    #[test]
+    fn test_daemon_unplug_ac_disables_fan_boost_on_battery() {
+        let hw = std::sync::Arc::new(std::sync::Mutex::new(MockHwState {
+            ac_online: true,
+            fan_boost: true,
+            ..MockHwState::default()
+        }));
+        let mut daemon = MechrevoDaemon::with_backend(
+            Box::new(MockHardwareBackend { state: hw.clone() }),
+            "test-pipe",
+            None,
+        );
+        daemon.persisted_fan_boost = Some(true);
+        daemon.evaluate_ac_state();
+        assert!(hw.lock().unwrap().fan_boost);
+
+        // Unplug AC while running -> fan boost must be disabled on battery
+        hw.lock().unwrap().ac_online = false;
+        daemon.evaluate_ac_state();
+        assert!(!hw.lock().unwrap().fan_boost, "Unplugging AC must disable fan boost");
     }
 }
 

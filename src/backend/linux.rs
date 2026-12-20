@@ -1,6 +1,7 @@
 //! Linux sysfs/hwmon/powercap hardware backend wrapping existing drivers.
 
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use crate::core::battery::{BatteryDriver, POWER_SUPPLY_BASE};
 use crate::core::cpu::IntelRaplDriver;
@@ -19,6 +20,7 @@ pub struct LinuxSysfsBackend {
     battery_drv: BatteryDriver,
     keyboard_drv: KeyboardDriver,
     fan_drv: FanDriver,
+    cached_chassis: OnceLock<Option<String>>,
 }
 
 impl LinuxSysfsBackend {
@@ -37,7 +39,14 @@ impl LinuxSysfsBackend {
             battery_drv,
             keyboard_drv,
             fan_drv: fan,
+            cached_chassis: OnceLock::new(),
         }
+    }
+
+    fn chassis_name(&self) -> Option<&str> {
+        self.cached_chassis
+            .get_or_init(|| self.profile_mgr.platform().get_dmi_product_name())
+            .as_deref()
     }
 }
 
@@ -55,6 +64,10 @@ impl HardwareBackend for LinuxSysfsBackend {
             .get_battery_status()
             .map(|s| s.charge_threshold)
             .ok()
+    }
+
+    fn normalize_charge_threshold(&self, threshold: u32) -> u32 {
+        self.battery_drv.effective_threshold(threshold)
     }
 
     fn set_keyboard_brightness(&self, brightness_percent: u32) -> Result<()> {
@@ -111,16 +124,15 @@ impl HardwareBackend for LinuxSysfsBackend {
         }
 
         if let Ok(status) = self.battery_drv.get_battery_status() {
-            let lower = status.status.to_lowercase();
-            if lower.contains("charging") || lower.contains("full") {
-                return true;
-            }
+            let lower = status.status.trim().to_lowercase();
+            // Check "discharging" and "not charging" before "charging" because both contain "charging".
             if lower.contains("discharging") {
                 return false;
             }
-            if lower.contains("not charging")
-                && status.capacity_percent + 2 >= status.charge_threshold
-            {
+            if lower.contains("not charging") {
+                return status.capacity_percent + 2 >= status.charge_threshold;
+            }
+            if lower == "charging" || lower == "full" {
                 return true;
             }
         }
@@ -135,13 +147,13 @@ impl HardwareBackend for LinuxSysfsBackend {
         let _ = writeln!(out, "==================================================");
 
         // 0. Hardware Chassis
-        let platform_drv = AcpiPlatformDriver::new(self.ctx.clone());
-        if let Some(chassis) = platform_drv.get_dmi_product_name() {
+        let platform_drv = self.profile_mgr.platform();
+        if let Some(chassis) = self.chassis_name() {
             let _ = writeln!(out, "[*] Hardware Chassis: {}", chassis);
         }
 
         // 1. CPU
-        let cpu_drv = IntelRaplDriver::new(self.ctx.clone());
+        let cpu_drv = self.profile_mgr.cpu();
         let hwmon = self.fan_drv.get_hwmon_snapshot();
         match cpu_drv.get_power_limits() {
             Ok(limits) => {
@@ -163,55 +175,48 @@ impl HardwareBackend for LinuxSysfsBackend {
                 let _ = writeln!(out, "[-] Intel RAPL (CPU): Unavailable ({}){}", e, temp_str);
             }
         }
-        let epp_nodes = cpu_drv.find_epp_nodes();
-        if let Some(first_epp) = epp_nodes.first() {
-            if let Ok(curr_epp) = self.ctx.read_text(first_epp) {
-                let _ = writeln!(out, "    Energy Perf Preference (EPP): {}", curr_epp);
-            }
+        if let Some(curr_epp) = cpu_drv.read_first_epp() {
+            let _ = writeln!(out, "    Energy Perf Preference (EPP): {}", curr_epp);
         }
 
-        // 2. GPU
-        let gpu_drv = NvidiaSmiDriver::default().with_ctx(self.ctx.clone());
-        if gpu_drv.is_available() {
-            match gpu_drv.get_gpu_info() {
-                Ok(info) if info.is_suspended => {
-                    let _ = writeln!(out, "[*] NVIDIA dGPU: {}", info.name);
-                    let db_str = match info.dynamic_boost_active {
-                        Some(true) => " | Dynamic Boost: [nvidia-powerd active]",
-                        Some(false) => " | Dynamic Boost: [nvidia-powerd inactive]",
-                        None => "",
-                    };
-                    let _ = writeln!(
-                        out,
-                        "    Power State: Suspended (PCIe RTD3 D3cold - Zero Wakeup){}",
-                        db_str
-                    );
-                }
-                Ok(info) => {
-                    let _ = writeln!(out, "[*] NVIDIA dGPU: {}", info.name);
-                    let tgp_str = match info.dynamic_boost_active {
-                        Some(true) => format!(
-                            "    TGP Limit: {:.0}W (115W Base + 25W Dynamic Boost [nvidia-powerd active])",
-                            info.current_power_limit_w
-                        ),
-                        Some(false) => format!(
-                            "    TGP Limit: {:.0}W (Base TGP; 25W Dynamic Boost inactive, run 'systemctl start nvidia-powerd')",
-                            info.current_power_limit_w
-                        ),
-                        None => format!(
-                            "    TGP Limit: {:.0}W (Max: {:.0}W)",
-                            info.current_power_limit_w, info.max_power_limit_w
-                        ),
-                    };
-                    let _ = writeln!(out, "{}", tgp_str);
-                    let _ = writeln!(out, "    Temperature: {}°C", info.temperature_c);
-                }
-                Err(e) => {
-                    let _ = writeln!(out, "[-] NVIDIA dGPU: Query error ({})", e);
-                }
+        // 2. GPU (call get_gpu_info directly so D3cold short-circuits without spawning `nvidia-smi -L`)
+        let gpu_drv = self.profile_mgr.gpu();
+        match gpu_drv.get_gpu_info() {
+            Ok(info) if info.is_suspended => {
+                let _ = writeln!(out, "[*] NVIDIA dGPU: {}", info.name);
+                let db_str = match info.dynamic_boost_active {
+                    Some(true) => " | Dynamic Boost: [nvidia-powerd active]",
+                    Some(false) => " | Dynamic Boost: [nvidia-powerd inactive]",
+                    None => "",
+                };
+                let _ = writeln!(
+                    out,
+                    "    Power State: Suspended (PCIe RTD3 D3cold - Zero Wakeup){}",
+                    db_str
+                );
             }
-        } else {
-            let _ = writeln!(out, "[-] NVIDIA dGPU: Not available or driver not loaded");
+            Ok(info) => {
+                let _ = writeln!(out, "[*] NVIDIA dGPU: {}", info.name);
+                let tgp_str = match info.dynamic_boost_active {
+                    Some(true) => format!(
+                        "    TGP Limit: {:.0}W (115W Base + 25W Dynamic Boost [nvidia-powerd active])",
+                        info.current_power_limit_w
+                    ),
+                    Some(false) => format!(
+                        "    TGP Limit: {:.0}W (Base TGP; 25W Dynamic Boost inactive, run 'systemctl start nvidia-powerd')",
+                        info.current_power_limit_w
+                    ),
+                    None => format!(
+                        "    TGP Limit: {:.0}W (Max: {:.0}W)",
+                        info.current_power_limit_w, info.max_power_limit_w
+                    ),
+                };
+                let _ = writeln!(out, "{}", tgp_str);
+                let _ = writeln!(out, "    Temperature: {}°C", info.temperature_c);
+            }
+            Err(_) => {
+                let _ = writeln!(out, "[-] NVIDIA dGPU: Not available or driver not loaded");
+            }
         }
 
         // 3. ACPI Platform Profile
@@ -271,46 +276,40 @@ impl HardwareBackend for LinuxSysfsBackend {
     }
 
     fn get_system_status_info(&self, active_profile: &str) -> SystemInfoReport {
-        let platform_drv = AcpiPlatformDriver::new(self.ctx.clone());
-        let chassis = platform_drv
-            .get_dmi_product_name()
-            .unwrap_or_else(|| "Unknown Chassis".to_string());
+        let platform_drv = self.profile_mgr.platform();
+        let chassis = self
+            .chassis_name()
+            .unwrap_or("Unknown Chassis")
+            .to_string();
         let acpi_profile = platform_drv.get_current_profile().ok();
 
-        let cpu_drv = IntelRaplDriver::new(self.ctx.clone());
+        let cpu_drv = self.profile_mgr.cpu();
         let hwmon = self.fan_drv.get_hwmon_snapshot();
         let (cpu_pl1_w, cpu_pl2_w) = match cpu_drv.get_power_limits() {
             Ok(limits) => (Some(limits.pl1_w), Some(limits.pl2_w)),
             Err(_) => (None, None),
         };
         let cpu_temp_c = hwmon.cpu_temp_c;
-        let cpu_epp = cpu_drv
-            .find_epp_nodes()
-            .first()
-            .and_then(|node| self.ctx.read_text(node).ok());
+        let cpu_epp = cpu_drv.read_first_epp();
 
-        let gpu_drv = NvidiaSmiDriver::default().with_ctx(self.ctx.clone());
+        let gpu_drv = self.profile_mgr.gpu();
         let (gpu_name, gpu_power_w, gpu_temp_c, gpu_d3cold, gpu_dynamic_boost) =
-            if gpu_drv.is_available() {
-                match gpu_drv.get_gpu_info() {
-                    Ok(info) if info.is_suspended => (
-                        Some(info.name),
-                        None,
-                        None,
-                        true,
-                        info.dynamic_boost_active,
-                    ),
-                    Ok(info) => (
-                        Some(info.name),
-                        Some(info.current_power_limit_w),
-                        Some(info.temperature_c),
-                        false,
-                        info.dynamic_boost_active,
-                    ),
-                    Err(_) => (None, None, None, false, None),
-                }
-            } else {
-                (None, None, None, false, None)
+            match gpu_drv.get_gpu_info() {
+                Ok(info) if info.is_suspended => (
+                    Some(info.name),
+                    None,
+                    None,
+                    true,
+                    info.dynamic_boost_active,
+                ),
+                Ok(info) => (
+                    Some(info.name),
+                    Some(info.current_power_limit_w),
+                    Some(info.temperature_c),
+                    false,
+                    info.dynamic_boost_active,
+                ),
+                Err(_) => (None, None, None, false, None),
             };
 
         let (battery_percent, battery_status, battery_threshold) =

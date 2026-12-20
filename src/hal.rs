@@ -1,6 +1,7 @@
 //! Hardware Abstraction Layer (HAL) and SysfsContext.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::{MechrevoError, Result};
@@ -48,43 +49,51 @@ impl SysfsContext {
     /// Reads UTF-8 text from a sysfs path, returning the trimmed string.
     pub fn read_text(&self, path_str: &str) -> Result<String> {
         let target = self.resolve(path_str);
-        if !target.exists() {
-            return Err(MechrevoError::HardwareInterface(format!(
-                "Sysfs node not found: {}",
-                path_str
-            )));
-        }
-
         match fs::read_to_string(&target) {
             Ok(content) => Ok(content.trim().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(
+                MechrevoError::HardwareInterface(format!("Sysfs node not found: {path_str}")),
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 Err(MechrevoError::PermissionDenied)
             }
             Err(e) => Err(MechrevoError::HardwareInterface(format!(
-                "Failed to read sysfs node {}: {}",
-                path_str, e
+                "Failed to read sysfs node {path_str}: {e}"
             ))),
         }
     }
 
-    /// Writes text content to a sysfs path.
+    /// Writes text content to an existing sysfs path without creating new files.
     pub fn write_text(&self, path_str: &str, value: &str) -> Result<()> {
         let target = self.resolve(path_str);
-        if !target.exists() {
-            return Err(MechrevoError::HardwareInterface(format!(
-                "Sysfs node not found: {}",
-                path_str
-            )));
-        }
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&target)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(MechrevoError::HardwareInterface(format!(
+                    "Sysfs node not found: {path_str}"
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(MechrevoError::PermissionDenied);
+            }
+            Err(e) => {
+                return Err(MechrevoError::HardwareInterface(format!(
+                    "Failed to write to sysfs node {path_str}: {e}"
+                )));
+            }
+        };
 
-        match fs::write(&target, value) {
+        match file.write_all(value.as_bytes()) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 Err(MechrevoError::PermissionDenied)
             }
             Err(e) => Err(MechrevoError::HardwareInterface(format!(
-                "Failed to write to sysfs node {}: {}",
-                path_str, e
+                "Failed to write to sysfs node {path_str}: {e}"
             ))),
         }
     }

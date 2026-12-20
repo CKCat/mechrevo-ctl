@@ -1,10 +1,17 @@
 //! NVIDIA GPU power management driver via nvidia-smi.
 
 use std::process::Command;
+#[cfg(unix)]
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use crate::error::{MechrevoError, Result};
 
 use crate::hal::SysfsContext;
+
+#[cfg(unix)]
+const DYNAMIC_BOOST_CACHE_TTL: Duration = Duration::from_secs(10);
 
 pub const MIN_TGP_W: f64 = 30.0;
 pub const MAX_TGP_W: f64 = 175.0;
@@ -25,6 +32,8 @@ pub struct GpuInfo {
 pub struct NvidiaSmiDriver {
     binary_path: String,
     ctx: SysfsContext,
+    #[cfg(unix)]
+    db_cache: Mutex<Option<(bool, Instant)>>,
 }
 
 impl Default for NvidiaSmiDriver {
@@ -38,6 +47,8 @@ impl NvidiaSmiDriver {
         Self {
             binary_path: binary_path.into(),
             ctx: SysfsContext::new(),
+            #[cfg(unix)]
+            db_cache: Mutex::new(None),
         }
     }
 
@@ -70,12 +81,14 @@ impl NvidiaSmiDriver {
                         if vendor.trim().eq_ignore_ascii_case("0x10de") {
                             // PCI Class Verification: Must be Display/3D controller (0x03*)
                             // 0x030000: VGA compatible controller, 0x030200: 3D controller
-                            if let Ok(class_str) = self.ctx.read_text(&class_node) {
-                                let clean_class = class_str.trim().to_lowercase();
-                                if !clean_class.starts_with("0x03") {
-                                    // Skip companion functions like HD Audio (0x040300) or USB xHCI (0x0c0330)
-                                    continue;
-                                }
+                            let Ok(class_str) = self.ctx.read_text(&class_node) else {
+                                // Skip devices whose class cannot be verified to avoid false positives.
+                                continue;
+                            };
+                            let clean_class = class_str.trim().to_lowercase();
+                            if !clean_class.starts_with("0x03") {
+                                // Skip companion functions like HD Audio (0x040300) or USB xHCI (0x0c0330)
+                                continue;
                             }
 
                             if let Ok(status) = self.ctx.read_text(&status_node) {
@@ -123,21 +136,38 @@ impl NvidiaSmiDriver {
     /// Detects whether NVIDIA Dynamic Boost daemon (nvidia-powerd) is actively running.
     /// In mobile Ada Lovelace (RTX 4060 Laptop), 140W max TGP is impossible without nvidia-powerd.
     pub fn is_dynamic_boost_active(&self) -> bool {
-        if self.ctx.exists(DYNAMIC_BOOST_MOCK_NODE) || self.ctx.exists(DYNAMIC_BOOST_PID_NODE) {
-            return true;
-        }
+        let marker_present =
+            self.ctx.exists(DYNAMIC_BOOST_MOCK_NODE) || self.ctx.exists(DYNAMIC_BOOST_PID_NODE);
 
         #[cfg(unix)]
         {
-            Command::new("systemctl")
+            if marker_present {
+                return true;
+            }
+            if self.ctx.root_path().is_none() {
+                if let Ok(guard) = self.db_cache.lock() {
+                    if let Some((cached, at)) = *guard {
+                        if at.elapsed() < DYNAMIC_BOOST_CACHE_TTL {
+                            return cached;
+                        }
+                    }
+                }
+            }
+            let active = Command::new("systemctl")
                 .args(["is-active", "--quiet", "nvidia-powerd"])
                 .output()
                 .map(|out| out.status.success())
-                .unwrap_or(false)
+                .unwrap_or(false);
+            if self.ctx.root_path().is_none() {
+                if let Ok(mut guard) = self.db_cache.lock() {
+                    *guard = Some((active, Instant::now()));
+                }
+            }
+            active
         }
         #[cfg(not(unix))]
         {
-            false
+            marker_present
         }
     }
 

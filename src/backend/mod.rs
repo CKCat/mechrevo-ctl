@@ -232,7 +232,7 @@ pub struct SystemHardwareInfo {
 }
 
 /// Abstracts platform-specific hardware control and telemetry for `MechrevoDaemon`.
-pub trait HardwareBackend: Send {
+pub trait HardwareBackend: Send + Sync {
     fn apply_profile(&self, mode: &str) -> Result<ProfileApplyResult>;
     fn set_charge_threshold(&self, threshold: u32) -> Result<()>;
     fn get_battery_threshold(&self) -> Option<u32>;
@@ -241,6 +241,11 @@ pub trait HardwareBackend: Send {
     fn is_ac_online(&self) -> bool;
     fn get_system_status_summary(&self, active_profile: &str) -> String;
     fn get_system_status_info(&self, active_profile: &str) -> SystemInfoReport;
+
+    /// Maps a requested charge threshold to the discrete value the hardware reports back.
+    fn normalize_charge_threshold(&self, threshold: u32) -> u32 {
+        threshold
+    }
 
     /// Optional platform-specific guidance appended after setting the battery charge threshold.
     fn battery_threshold_set_note(&self) -> Option<&'static str> {

@@ -99,6 +99,28 @@ impl BatteryDriver {
         None
     }
 
+    /// Returns the effective hardware threshold that `set_charge_threshold` maps to.
+    /// On Tuxedo discrete charging profiles (stationary=80, balanced=90, high_capacity=100),
+    /// continuous values like 60% quantize to 80% so daemon sync loops avoid infinite rewrites.
+    pub fn effective_threshold(&self, threshold_percent: u32) -> u32 {
+        if let Ok(bat_path) = self.find_battery_path() {
+            if self.find_threshold_node(&bat_path).is_some() {
+                return threshold_percent;
+            }
+        }
+        if self.find_tuxedo_charging_profile_node().is_some() {
+            if threshold_percent <= 80 {
+                80
+            } else if threshold_percent <= 90 {
+                90
+            } else {
+                100
+            }
+        } else {
+            threshold_percent
+        }
+    }
+
     /// Reads current battery charge percentage, state, and conservation threshold.
     pub fn get_battery_status(&self) -> Result<BatteryStatus> {
         let bat_path = self.find_battery_path()?;

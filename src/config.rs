@@ -1,8 +1,49 @@
 //! Power profile definitions and hardware presets.
 
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MechrevoError, Result};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes bytes to `path` via a unique sibling temporary file and rename.
+pub fn atomic_write_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let pid = std::process::id();
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "file".into());
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp-{pid}-{seq}"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(content)?;
+        let _ = file.sync_all();
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
 
 /// Represents a hardware performance and thermal release profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,5 +106,30 @@ pub fn get_profile_by_name(name: &str) -> Result<PowerProfile> {
         .into_iter()
         .find(|p| p.name == normalized)
         .ok_or_else(|| MechrevoError::UnsupportedProfile(name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_atomic_write_file_creates_and_overwrites_cleanly() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("nested").join("state.json");
+
+        atomic_write_file(&target, br#"{"a":1}"#).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"a":1}"#);
+
+        atomic_write_file(&target, br#"{"a":2,"b":3}"#).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"a":2,"b":3}"#);
+
+        let leftover: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftover.is_empty(), "No temp files should remain: {leftover:?}");
+    }
 }
 

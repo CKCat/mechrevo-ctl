@@ -141,8 +141,30 @@ impl IntelRaplDriver {
         ))
     }
 
+    /// Determines whether PL2 must be written before PL1 for a single RAPL domain
+    /// to preserve the physical `PL1 <= PL2` invariant.
+    pub fn should_write_pl2_first(&self, pl2_node: &str, target_pl2_uw: u64) -> bool {
+        self.ctx
+            .read_text(pl2_node)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|curr_pl2_uw| target_pl2_uw >= curr_pl2_uw)
+            .unwrap_or(true)
+    }
+
+    /// Reads the first available CPU Energy Performance Preference (EPP) value without full directory scan.
+    pub fn read_first_epp(&self) -> Option<String> {
+        let policy0 = format!("{CPUFREQ_BASE_PATH}/policy0/energy_performance_preference");
+        if let Ok(val) = self.ctx.read_text(&policy0) {
+            return Some(val);
+        }
+        self.find_epp_nodes()
+            .first()
+            .and_then(|node| self.ctx.read_text(node).ok())
+    }
+
     /// Sets new PL1 and PL2 limits in Watts across ALL active domains (MSR + MMIO).
-    /// Enforces anti-inversion timing axioms ($PL2_{new} \ge PL2_{old}$) and synchronizes
+    /// Enforces anti-inversion timing axioms ($PL2_{new} \ge PL2_{old}$) per domain and synchronizes
     /// both MSR and MMIO interfaces to bypass Intel 14th Gen HX P-Unit MIN(MSR, MMIO) clamps.
     pub fn set_power_limits(&self, pl1_w: f64, pl2_w: f64) -> Result<()> {
         if !(MIN_PL_W..=MAX_PL1_W).contains(&pl1_w) {
@@ -174,9 +196,6 @@ impl IntelRaplDriver {
         let pl1_uw = (pl1_w * 1_000_000.0) as u64;
         let pl2_uw = (pl2_w * 1_000_000.0) as u64;
 
-        let current_pl2 = self.get_power_limits().map(|c| c.pl2_w).ok();
-        let write_pl2_first = current_pl2.map(|curr| pl2_w >= curr).unwrap_or(true);
-
         let mut write_success = false;
         let mut last_err = None;
 
@@ -186,19 +205,27 @@ impl IntelRaplDriver {
                 continue;
             }
 
+            let write_pl2_first = self.should_write_pl2_first(&pl2_node, pl2_uw);
             let res = if write_pl2_first {
                 self.ctx
-                    .write_text(&pl2_node, &format!("{}\n", pl2_uw))
-                    .and_then(|_| self.ctx.write_text(&pl1_node, &format!("{}\n", pl1_uw)))
+                    .write_text(&pl2_node, &format!("{pl2_uw}\n"))
+                    .and_then(|_| self.ctx.write_text(&pl1_node, &format!("{pl1_uw}\n")))
             } else {
                 self.ctx
-                    .write_text(&pl1_node, &format!("{}\n", pl1_uw))
-                    .and_then(|_| self.ctx.write_text(&pl2_node, &format!("{}\n", pl2_uw)))
+                    .write_text(&pl1_node, &format!("{pl1_uw}\n"))
+                    .and_then(|_| self.ctx.write_text(&pl2_node, &format!("{pl2_uw}\n")))
             };
 
             match res {
                 Ok(()) => write_success = true,
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    if active_bases.len() > 1 {
+                        tracing::warn!(
+                            "Failed writing RAPL domain {base_str}: {e} (continuing remaining domains)"
+                        );
+                    }
+                    last_err = Some(e);
+                }
             }
         }
 
@@ -490,6 +517,50 @@ mod tests {
         let p1_epp = std::fs::read_to_string(policy1.join("energy_performance_preference")).unwrap();
         assert_eq!(p0_epp.trim(), "performance");
         assert_eq!(p1_epp.trim(), "performance");
+    }
+
+    #[test]
+    fn test_rapl_dual_domain_per_domain_anti_inversion() {
+        let dir = tempdir().unwrap();
+        let ctx = SysfsContext::with_root(dir.path());
+
+        // MSR domain at high limits (105W / 135W) -> lowering to 75W / 90W writes PL1 first.
+        let msr_base = ctx.resolve("/sys/class/powercap/intel-rapl/intel-rapl:0");
+        std::fs::create_dir_all(&msr_base).unwrap();
+        std::fs::write(msr_base.join("constraint_0_power_limit_uw"), "105000000\n").unwrap();
+        std::fs::write(msr_base.join("constraint_1_power_limit_uw"), "135000000\n").unwrap();
+
+        // MMIO domain reset low by BIOS (45W / 55W) -> raising to 75W / 90W MUST write PL2 first
+        // (cannot reuse MSR's write_pl2_first=false).
+        let mmio_base = ctx.resolve("/sys/class/powercap/intel-rapl-mmio/intel-rapl-mmio:0");
+        std::fs::create_dir_all(&mmio_base).unwrap();
+        std::fs::write(mmio_base.join("constraint_0_power_limit_uw"), "45000000\n").unwrap();
+        std::fs::write(mmio_base.join("constraint_1_power_limit_uw"), "55000000\n").unwrap();
+
+        let driver = IntelRaplDriver::new(ctx);
+        // Verify domain-level helper agrees: MSR lowers (false), MMIO raises (true).
+        let (_, msr_p2) =
+            driver.resolve_nodes_for_base("/sys/class/powercap/intel-rapl/intel-rapl:0");
+        let (_, mmio_p2) =
+            driver.resolve_nodes_for_base("/sys/class/powercap/intel-rapl-mmio/intel-rapl-mmio:0");
+        assert!(
+            !driver.should_write_pl2_first(&msr_p2, 90_000_000),
+            "MSR lowering 135W -> 90W must write PL1 first"
+        );
+        assert!(
+            driver.should_write_pl2_first(&mmio_p2, 90_000_000),
+            "MMIO raising 55W -> 90W must write PL2 first"
+        );
+
+        driver.set_power_limits(75.0, 90.0).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(msr_base.join("constraint_0_power_limit_uw")).unwrap().trim(),
+            "75000000"
+        );
+        assert_eq!(
+            std::fs::read_to_string(mmio_base.join("constraint_1_power_limit_uw")).unwrap().trim(),
+            "90000000"
+        );
     }
 }
 

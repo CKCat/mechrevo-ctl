@@ -377,6 +377,21 @@ impl ProfileManager {
         &self.fan
     }
 
+    /// Accesses the underlying IntelRaplDriver instance.
+    pub fn cpu(&self) -> &IntelRaplDriver {
+        &self.cpu
+    }
+
+    /// Accesses the underlying NvidiaSmiDriver instance.
+    pub fn gpu(&self) -> &NvidiaSmiDriver {
+        &self.gpu
+    }
+
+    /// Accesses the underlying AcpiPlatformDriver instance.
+    pub fn platform(&self) -> &AcpiPlatformDriver {
+        &self.platform
+    }
+
     /// Applies a named profile across ACPI platform, CPU limits, GPU limits, and fan policy.
     /// Gracefully degrades on platforms without writable RAPL (e.g. AMD Zen / locked UEFI).
     pub fn apply_profile(&self, profile_name: &str) -> Result<ProfileApplyResult> {
