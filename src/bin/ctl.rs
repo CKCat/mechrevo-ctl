@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-#[cfg(windows)]
 use mechrevo::backend::HardwareBackend;
 use mechrevo::backend::{HardwareSwitch, HardwareSwitchesState, MuxMode, SystemHardwareInfo};
 use mechrevo::daemon::{IpcRequest, IpcResponse};
@@ -118,7 +117,7 @@ fn cmd_status(ctx: &SysfsContext) -> Result<()> {
         }
     }
 
-    // 本地回退：Windows 下直接通过只读后端读取，Linux 下直接扫描 sysfs 节点
+    // 本地回退：Windows 下直接通过只读后端读取，Linux 下复用 LinuxSysfsBackend 避免重复实现
     #[cfg(windows)]
     {
         let _ = ctx;
@@ -128,110 +127,9 @@ fn cmd_status(ctx: &SysfsContext) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-    println!("==================================================");
-    println!("      MECHREVO Control Center - System Status");
-    println!("==================================================");
-
-    // 0. Hardware Chassis
-    let platform_drv = AcpiPlatformDriver::new(ctx.clone());
-    if let Some(chassis) = platform_drv.get_dmi_product_name() {
-        println!("[*] Hardware Chassis: {}", chassis);
-    }
-
-    // 1. CPU
-    let cpu_drv = IntelRaplDriver::new(ctx.clone());
-    let fan_drv = FanDriver::new(ctx.clone());
-    let hwmon = fan_drv.get_hwmon_snapshot();
-    match cpu_drv.get_power_limits() {
-        Ok(limits) => {
-            let temp_str = hwmon
-                .cpu_temp_c
-                .map(|t| format!(" | Temp: {}°C", t))
-                .unwrap_or_default();
-            println!(
-                "[*] Intel RAPL (CPU): PL1 = {:.0}W | PL2 = {:.0}W{}",
-                limits.pl1_w, limits.pl2_w, temp_str
-            );
-        }
-        Err(e) => {
-            let temp_str = hwmon
-                .cpu_temp_c
-                .map(|t| format!(" (Temp: {}°C)", t))
-                .unwrap_or_default();
-            println!("[-] Intel RAPL (CPU): Unavailable ({}){}", e, temp_str);
-        }
-    }
-    let epp_nodes = cpu_drv.find_epp_nodes();
-    if let Some(first_epp) = epp_nodes.first() {
-        if let Ok(curr_epp) = ctx.read_text(first_epp) {
-            println!("    Energy Perf Preference (EPP): {}", curr_epp);
-        }
-    }
-
-    // 2. GPU
-    let gpu_drv = NvidiaSmiDriver::default().with_ctx(ctx.clone());
-    if gpu_drv.is_available() {
-        match gpu_drv.get_gpu_info() {
-            Ok(info) if info.is_suspended => {
-                println!("[*] NVIDIA dGPU: {}", info.name);
-                println!("    Power State: Suspended (PCIe RTD3 D3cold - Zero Wakeup)");
-            }
-            Ok(info) => {
-                println!("[*] NVIDIA dGPU: {}", info.name);
-                println!(
-                    "    TGP Limit: {:.0}W (Max: {:.0}W)",
-                    info.current_power_limit_w, info.max_power_limit_w
-                );
-                println!("    Temperature: {}°C", info.temperature_c);
-            }
-            Err(e) => println!("[-] NVIDIA dGPU: Query error ({})", e),
-        }
-    } else {
-        println!("[-] NVIDIA dGPU: Not available or driver not loaded");
-    }
-
-    // 3. ACPI Platform Profile
-    let platform_drv = AcpiPlatformDriver::new(ctx.clone());
-    match platform_drv.get_current_profile() {
-        Ok(profile) => println!("[*] ACPI Platform Profile: {}", profile),
-        Err(_) => println!(
-            "[-] ACPI Platform Profile: Not available in kernel (managed via native Intel RAPL & EPP; install tuxedo-drivers for EC thermal curve link)"
-        ),
-    }
-
-    // 4. Battery
-    let bat_drv = BatteryDriver::new(ctx.clone());
-    match bat_drv.get_battery_status() {
-        Ok(status) => println!(
-            "[*] Battery: {}% ({}) | Threshold Limit: {}%",
-            status.capacity_percent, status.status, status.charge_threshold
-        ),
-        Err(e) => println!("[-] Battery: Unavailable ({})", e),
-    }
-
-    // 5. Keyboard
-    let kbd_drv = KeyboardDriver::new(ctx.clone());
-    match kbd_drv.get_brightness_percent() {
-        Ok(brightness) => println!("[*] Keyboard Backlight: {}%", brightness),
-        Err(e) => println!("[-] Keyboard Backlight: Unavailable ({})", e),
-    }
-
-    // 6. Cooling & Fans (hwmon + Fan Boost)
-    let boost_str = match fan_drv.get_fan_boost() {
-        Some(true) => "Boost: ON",
-        Some(false) => "Boost: OFF",
-        None => "Boost: N/A",
-    };
-    let fan_rpm_str = match (hwmon.fan1_rpm, hwmon.fan2_rpm) {
-        (Some(f1), Some(f2)) => format!("Fan 1: {} RPM | Fan 2: {} RPM", f1, f2),
-        (Some(f1), None) => format!("Fan 1: {} RPM", f1),
-        (None, Some(f2)) => format!("Fan 2: {} RPM", f2),
-        (None, None) => "Managed by EC firmware".to_string(),
-    };
-    println!("[*] Cooling (Fans): {} ({})", fan_rpm_str, boost_str);
-
-    println!("==================================================");
-    Ok(())
+        let backend = mechrevo::backend::linux::LinuxSysfsBackend::new(ctx.clone());
+        println!("{}", backend.get_system_status_summary("balanced"));
+        Ok(())
     }
 }
 
@@ -249,9 +147,6 @@ fn update_persisted_daemon_state(
     path: &std::path::Path,
     mutate: impl FnOnce(&mut mechrevo::daemon::DaemonState),
 ) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let mut state: mechrevo::daemon::DaemonState = if path.exists() {
         std::fs::read_to_string(path)
             .ok()
@@ -262,7 +157,9 @@ fn update_persisted_daemon_state(
     };
     mutate(&mut state);
     if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let _ = std::fs::write(path, json);
+        if let Err(e) = mechrevo::config::atomic_write_file(path, json.as_bytes()) {
+            eprintln!("[!] Warning: Failed to save state file {}: {e}", path.display());
+        }
     }
 }
 
@@ -488,25 +385,21 @@ fn cmd_reload_profile(ctx: &SysfsContext) -> Result<()> {
     #[cfg(not(windows))]
     {
         eprintln!("[!] Warning: Daemon IPC unreachable during resume. Performing power-aware hardware state self-healing...");
-        let daemon = mechrevo::daemon::MechrevoDaemon::new(ctx.clone(), None);
-        let fallback_mode = if daemon.is_ac_online() {
-            "balanced"
+        let mut daemon = mechrevo::daemon::MechrevoDaemon::new(ctx.clone(), None);
+        let resp_str = daemon.handle_ipc_request(r#"{"action":"reload_profile"}"#);
+        let resp: IpcResponse = serde_json::from_str(&resp_str)
+            .map_err(|e| MechrevoError::Ipc(e.to_string()))?;
+        if resp.success {
+            println!(
+                "[+] Hardware state self-healed: {}",
+                resp.message.unwrap_or_default()
+            );
+            Ok(())
         } else {
-            "office"
-        };
-        let target_mode = daemon.manual_profile_override.as_deref().unwrap_or(fallback_mode);
-
-        let cpu = IntelRaplDriver::new(ctx.clone());
-        let gpu = NvidiaSmiDriver::default().with_ctx(ctx.clone());
-        let platform = AcpiPlatformDriver::new(ctx.clone());
-        let fan = FanDriver::new(ctx.clone());
-        let mgr = ProfileManager::new(cpu, gpu, platform, fan);
-        let res = mgr.apply_profile(target_mode)?;
-        println!(
-            "[+] Hardware state self-healed: Applied [{}] profile ({})",
-            res.applied_profile.name, res.applied_profile.display_name
-        );
-        Ok(())
+            Err(MechrevoError::HardwareInterface(
+                resp.error.unwrap_or_else(|| "Reload profile failed".to_string()),
+            ))
+        }
     }
 }
 
@@ -958,16 +851,31 @@ fn cmd_color(action: Option<&str>, value: Option<&str>) -> Result<()> {
             let preset: ColorPreset = preset_name.parse()?;
             let mut s = DisplayColorSettings::load_default();
             s.apply_preset(preset);
-            apply_display_color(&s)?;
             s.save_default()?;
+            let synced_to_tray = cfg!(windows)
+                && mechrevo::gui::single_instance::signal_named_event(
+                    mechrevo::gui::single_instance::DEFAULT_COLOR_SYNC_EVENT_NAME,
+                );
+            if !synced_to_tray {
+                apply_display_color(&s)?;
+                if cfg!(windows) && s.enabled && s.saturation_percent != 100 {
+                    eprintln!("[!] Note: DWM saturation matrix requires mechrevo-gui tray host to stay active.");
+                }
+            }
             println!("[+] Applied color preset: {}", preset);
             Ok(())
         }
         "reset" => {
             let mut s = DisplayColorSettings::load_default();
             s.apply_preset(ColorPreset::Standard);
-            apply_display_color(&s)?;
             s.save_default()?;
+            let synced_to_tray = cfg!(windows)
+                && mechrevo::gui::single_instance::signal_named_event(
+                    mechrevo::gui::single_instance::DEFAULT_COLOR_SYNC_EVENT_NAME,
+                );
+            if !synced_to_tray {
+                apply_display_color(&s)?;
+            }
             println!("[+] Display color enhancement reset to neutral");
             Ok(())
         }

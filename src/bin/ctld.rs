@@ -14,11 +14,12 @@ fn run_daemon() -> std::io::Result<()> {
     use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, RwLock};
     use std::time::Duration;
     use mechrevo::daemon::DEFAULT_SOCKET_PATH;
 
     const MAX_CONCURRENT_CLIENTS: usize = 16;
+    const MAX_FRAME_BYTES: usize = 64 * 1024;
     let active_clients = Arc::new(AtomicUsize::new(0));
 
     let running = Arc::new(AtomicBool::new(true));
@@ -92,14 +93,14 @@ fn run_daemon() -> std::io::Result<()> {
     let netlink_fd: Option<i32> = None;
 
     let ctx = SysfsContext::new();
-    let daemon = Arc::new(Mutex::new(MechrevoDaemon::new(
+    let daemon = Arc::new(RwLock::new(MechrevoDaemon::new(
         ctx,
         Some(socket_path.to_string()),
     )));
 
     tracing::info!("MECHREVO control daemon running (Rust native event-driven engine).");
     {
-        let mut d = daemon.lock().unwrap();
+        let mut d = daemon.write().expect("daemon rwlock poisoned");
         d.evaluate_ac_state();
     }
 
@@ -139,7 +140,12 @@ fn run_daemon() -> std::io::Result<()> {
         };
 
         if poll_ret < 0 {
-            // Interrupted by signal or error
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            tracing::warn!("poll() failed with non-EINTR error: {err}; backing off 200ms");
+            std::thread::sleep(Duration::from_millis(200));
             continue;
         }
 
@@ -205,17 +211,40 @@ fn run_daemon() -> std::io::Result<()> {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
 
-                            let mut buf = vec![0u8; 4096];
-                            if let Ok(n) = stream.read(&mut buf) {
-                                if n > 0 {
-                                    let payload = String::from_utf8_lossy(&buf[..n]);
-                                    let response_str = {
-                                        let mut d = daemon_clone.lock().unwrap();
-                                        d.handle_ipc_request(&payload)
-                                    };
-                                    let _ = stream.write_all(response_str.as_bytes());
-                                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                            let mut buf = Vec::with_capacity(512);
+                            let mut chunk = [0u8; 1024];
+                            loop {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if buf.len() + n > MAX_FRAME_BYTES {
+                                            tracing::warn!("UNIX IPC frame exceeded 64 KB limit");
+                                            buf.clear();
+                                            break;
+                                        }
+                                        buf.extend_from_slice(&chunk[..n]);
+                                    }
+                                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(_) => break,
                                 }
+                            }
+                            if !buf.is_empty() {
+                                let payload = String::from_utf8_lossy(&buf);
+                                let read_resp = daemon_clone
+                                    .read()
+                                    .expect("daemon rwlock poisoned")
+                                    .handle_ipc_read_only(&payload);
+                                let response_str = match read_resp {
+                                    Some(resp) => resp,
+                                    None => daemon_clone
+                                        .write()
+                                        .expect("daemon rwlock poisoned")
+                                        .handle_ipc_request(&payload),
+                                };
+                                let _ = stream.write_all(response_str.as_bytes());
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
                             }
                         });
                     }
@@ -225,7 +254,7 @@ fn run_daemon() -> std::io::Result<()> {
 
         // Trigger AC state check if netlink detected power change or poll timed out
         if trigger_ac_eval || poll_ret == 0 {
-            let mut d = daemon.lock().unwrap();
+            let mut d = daemon.write().expect("daemon rwlock poisoned");
             d.evaluate_ac_state();
         }
     }
@@ -270,14 +299,16 @@ fn dispatch_daemon_event(
 #[cfg(windows)]
 mod win_service {
     use std::ffi::OsString;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc, RwLock};
     use std::time::Duration;
 
     use mechrevo::backend::windows::power::is_gcu_bridge_running;
     use mechrevo::backend::windows::WindowsBackend;
     use mechrevo::daemon::{default_state_file_path, MechrevoDaemon};
-    use mechrevo::ipc::{windows::run_pipe_server, DEFAULT_IPC_ENDPOINT};
+    use mechrevo::ipc::{
+        windows::{run_pipe_server, PipeShutdownSignal},
+        DEFAULT_IPC_ENDPOINT,
+    };
     use windows_service::define_windows_service;
     use windows_service::service::{
         PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
@@ -327,15 +358,15 @@ mod win_service {
     }
 
     fn run_service() -> windows_service::Result<()> {
-        let running = Arc::new(AtomicBool::new(true));
+        let shutdown = PipeShutdownSignal::new().map_err(windows_service::Error::Winapi)?;
         let (event_tx, event_rx) = mpsc::channel::<DaemonControlEvent>();
 
-        let handler_running = running.clone();
+        let handler_shutdown = shutdown.clone();
         let handler_tx = event_tx.clone();
         let status_handle = service_control_handler::register(SERVICE_NAME, move |control_event| {
             match control_event {
                 ServiceControl::Stop | ServiceControl::Shutdown => {
-                    handler_running.store(false, Ordering::SeqCst);
+                    handler_shutdown.trigger();
                     let _ = handler_tx.send(DaemonControlEvent::Shutdown);
                     ServiceControlHandlerResult::NoError
                 }
@@ -392,35 +423,29 @@ mod win_service {
             }
         };
 
-        let daemon = Arc::new(Mutex::new(MechrevoDaemon::with_backend(
+        let daemon = Arc::new(RwLock::new(MechrevoDaemon::with_backend(
             Box::new(backend),
             DEFAULT_IPC_ENDPOINT,
             Some(default_state_file_path()),
         )));
         {
-            let mut d = daemon
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut d = daemon.write().expect("daemon rwlock poisoned");
             d.evaluate_ac_state();
         }
 
         let event_daemon = daemon.clone();
-        let event_running = running.clone();
+        let event_shutdown = shutdown.clone();
         let event_thread = std::thread::spawn(move || {
-            while event_running.load(Ordering::SeqCst) {
+            while event_shutdown.is_running() {
                 match event_rx.recv_timeout(Duration::from_secs(60)) {
                     Ok(ev) => {
-                        let mut d = event_daemon
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut d = event_daemon.write().expect("daemon rwlock poisoned");
                         if !dispatch_daemon_event(&mut d, ev) {
                             break;
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let mut d = event_daemon
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut d = event_daemon.write().expect("daemon rwlock poisoned");
                         d.evaluate_ac_state();
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -439,8 +464,8 @@ mod win_service {
         );
         tracing::info!("MECHREVO Windows Service running (event-driven PowerEvent engine).");
 
-        let pipe_res = run_pipe_server(DEFAULT_IPC_ENDPOINT, daemon, running.clone());
-        running.store(false, Ordering::SeqCst);
+        let pipe_res = run_pipe_server(DEFAULT_IPC_ENDPOINT, daemon, shutdown.clone());
+        shutdown.trigger();
         let _ = event_tx.send(DaemonControlEvent::Shutdown);
         let _ = event_thread.join();
 
@@ -465,14 +490,16 @@ mod win_service {
 
 #[cfg(windows)]
 fn run_console_daemon() -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{mpsc, Arc, RwLock};
     use std::time::Duration;
 
     use mechrevo::backend::windows::power::is_gcu_bridge_running;
     use mechrevo::backend::windows::WindowsBackend;
     use mechrevo::daemon::{default_state_file_path, MechrevoDaemon};
-    use mechrevo::ipc::{windows::run_pipe_server, DEFAULT_IPC_ENDPOINT};
+    use mechrevo::ipc::{
+        windows::{run_pipe_server, PipeShutdownSignal},
+        DEFAULT_IPC_ENDPOINT,
+    };
 
     if is_gcu_bridge_running() {
         let msg = "检测到官方服务 GCUBridge 正在运行。为防止双服务并发写入 EC 寄存器引发硬件异常，mechrevo-ctld 已拒绝启动。请先停止并禁用 GCUBridge 服务后再运行。";
@@ -486,47 +513,53 @@ fn run_console_daemon() -> std::io::Result<()> {
     })?;
 
     let state_path = default_state_file_path();
-    let daemon = Arc::new(Mutex::new(MechrevoDaemon::with_backend(
+    let daemon = Arc::new(RwLock::new(MechrevoDaemon::with_backend(
         Box::new(backend),
         DEFAULT_IPC_ENDPOINT,
         Some(state_path),
     )));
 
     {
-        let mut d = daemon
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut d = daemon.write().expect("daemon rwlock poisoned");
         d.evaluate_ac_state();
     }
 
-    let running = Arc::new(AtomicBool::new(true));
-    let signal_flag = running.clone();
+    let shutdown = PipeShutdownSignal::new()?;
+    let (event_tx, event_rx) = mpsc::channel::<DaemonControlEvent>();
+
+    let signal_shutdown = shutdown.clone();
+    let signal_tx = event_tx.clone();
     if let Err(e) = ctrlc::set_handler(move || {
-        signal_flag.store(false, Ordering::SeqCst);
+        signal_shutdown.trigger();
+        let _ = signal_tx.send(DaemonControlEvent::Shutdown);
     }) {
         tracing::warn!("Failed to install Ctrl-C handler: {}", e);
     }
 
-    let monitor_running = running.clone();
+    let monitor_shutdown = shutdown.clone();
     let monitor_daemon = daemon.clone();
     let monitor_handle = std::thread::spawn(move || {
-        while monitor_running.load(Ordering::SeqCst) {
-            for _ in 0..20 {
-                if !monitor_running.load(Ordering::SeqCst) {
-                    return;
+        while monitor_shutdown.is_running() {
+            match event_rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(ev) => {
+                    let mut d = monitor_daemon.write().expect("daemon rwlock poisoned");
+                    if !dispatch_daemon_event(&mut d, ev) {
+                        break;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut d = monitor_daemon.write().expect("daemon rwlock poisoned");
+                    d.evaluate_ac_state();
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            let mut d = monitor_daemon
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            d.evaluate_ac_state();
         }
     });
 
     tracing::info!("MECHREVO Windows control daemon running in console mode.");
-    let server_res = run_pipe_server(DEFAULT_IPC_ENDPOINT, daemon, running.clone());
-    running.store(false, Ordering::SeqCst);
+    let server_res = run_pipe_server(DEFAULT_IPC_ENDPOINT, daemon, shutdown.clone());
+    shutdown.trigger();
+    let _ = event_tx.send(DaemonControlEvent::Shutdown);
     let _ = monitor_handle.join();
     tracing::info!("MECHREVO control daemon stopped.");
     server_res

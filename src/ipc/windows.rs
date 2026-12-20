@@ -3,19 +3,19 @@
 use std::io;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     FALSE, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FlushFileBuffers, OPEN_EXISTING,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -24,7 +24,9 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     WaitNamedPipeW,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+};
 
 use crate::daemon::{IpcRequest, IpcResponse, MechrevoDaemon};
 
@@ -85,7 +87,42 @@ fn create_manual_event() -> io::Result<OwnedHandle> {
     OwnedHandle::new(raw).ok_or_else(io::Error::last_os_error)
 }
 
-fn create_pipe_instance(pipe_name: &str) -> io::Result<OwnedHandle> {
+/// Event-driven shutdown signal for the Windows Named Pipe server (zero idle polling).
+#[derive(Clone)]
+pub struct PipeShutdownSignal {
+    running: Arc<AtomicBool>,
+    stop_event: Arc<OwnedHandle>,
+}
+
+// SAFETY: `OwnedHandle` wraps a manual-reset Win32 event safe to share across threads for `SetEvent`/`WaitForMultipleObjects`.
+unsafe impl Sync for OwnedHandle {}
+
+impl PipeShutdownSignal {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            running: Arc::new(AtomicBool::new(true)),
+            stop_event: Arc::new(create_manual_event()?),
+        })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn trigger(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        // SAFETY: `self.stop_event` is a valid manual-reset Win32 event handle.
+        unsafe {
+            let _ = SetEvent(self.stop_event.raw());
+        }
+    }
+
+    fn event_raw(&self) -> HANDLE {
+        self.stop_event.raw()
+    }
+}
+
+fn build_pipe_security_descriptor() -> io::Result<OwnedSecurityDescriptor> {
     let sddl_w = to_wide_null(PIPE_SDDL);
     let mut psd: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: `sddl_w` is null-terminated UTF-16; `psd` is freed via `OwnedSecurityDescriptor`.
@@ -100,16 +137,20 @@ fn create_pipe_instance(pipe_name: &str) -> io::Result<OwnedHandle> {
     if ok == FALSE || psd.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let _sd_guard = OwnedSecurityDescriptor(psd);
+    Ok(OwnedSecurityDescriptor(psd))
+}
 
+fn create_pipe_instance_cached(
+    pipe_w: &[u16],
+    sd: &OwnedSecurityDescriptor,
+) -> io::Result<OwnedHandle> {
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: psd,
+        lpSecurityDescriptor: sd.0,
         bInheritHandle: FALSE,
     };
 
-    let pipe_w = to_wide_null(pipe_name);
-    // SAFETY: `pipe_w` is null-terminated UTF-16 and `sa` points to a valid security descriptor for this call.
+    // SAFETY: `pipe_w` is null-terminated UTF-16 and `sa` points to a valid cached security descriptor.
     let raw = unsafe {
         CreateNamedPipeW(
             pipe_w.as_ptr(),
@@ -302,22 +343,30 @@ fn read_newline_frame(handle: HANDLE, timeout: Duration) -> io::Result<Vec<u8>> 
     Ok(acc)
 }
 
-fn handle_pipe_client(pipe: OwnedHandle, daemon: Arc<Mutex<MechrevoDaemon>>) {
+fn handle_pipe_client(pipe: OwnedHandle, daemon: Arc<RwLock<MechrevoDaemon>>) {
     let timeout = Duration::from_secs(2);
     if let Ok(frame) = read_newline_frame(pipe.raw(), timeout) {
         if !frame.is_empty() {
             let payload = String::from_utf8_lossy(&frame);
-            let mut resp_bytes = {
-                let mut guard = daemon
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.handle_ipc_request(payload.trim()).into_bytes()
+            let trimmed = payload.trim();
+            let read_resp = daemon
+                .read()
+                .expect("daemon rwlock poisoned")
+                .handle_ipc_read_only(trimmed);
+            let mut resp_bytes = match read_resp {
+                Some(resp) => resp.into_bytes(),
+                None => daemon
+                    .write()
+                    .expect("daemon rwlock poisoned")
+                    .handle_ipc_request(trimmed)
+                    .into_bytes(),
             };
             resp_bytes.push(b'\n');
-            let _ = write_overlapped_all(pipe.raw(), &resp_bytes, timeout);
-            // SAFETY: `pipe.raw()` is a valid connected server pipe handle.
-            unsafe {
-                FlushFileBuffers(pipe.raw());
+            if write_overlapped_all(pipe.raw(), &resp_bytes, timeout).is_ok() {
+                // Bounded drain wait replaces blocking `FlushFileBuffers` so a stalled client
+                // cannot pin a worker thread indefinitely while normal clients exit on broken pipe.
+                let mut drain = [0u8; 1];
+                let _ = read_overlapped(pipe.raw(), &mut drain, Duration::from_millis(500));
             }
         }
     }
@@ -327,24 +376,28 @@ fn handle_pipe_client(pipe: OwnedHandle, daemon: Arc<Mutex<MechrevoDaemon>>) {
     }
 }
 
-/// Runs the blocking, cancellable Named Pipe server loop until `running` becomes `false`.
+/// Runs the event-driven, zero-polling Named Pipe server loop until `shutdown.trigger()` is called.
 pub fn run_pipe_server(
     pipe_name: &str,
-    daemon: Arc<Mutex<MechrevoDaemon>>,
-    running: Arc<AtomicBool>,
+    daemon: Arc<RwLock<MechrevoDaemon>>,
+    shutdown: PipeShutdownSignal,
 ) -> io::Result<()> {
     let active_clients = Arc::new(AtomicUsize::new(0));
+    let pipe_w = to_wide_null(pipe_name);
+    let sd = build_pipe_security_descriptor()?;
+    let ev = create_manual_event()?;
+    // Pre-create the initial pipe instance so at least one listener always exists.
+    let mut current_pipe = create_pipe_instance_cached(&pipe_w, &sd)?;
+
     tracing::info!("IPC Named Pipe server listening on: {}", pipe_name);
 
-    while running.load(Ordering::SeqCst) {
-        let pipe = create_pipe_instance(pipe_name)?;
-        let ev = create_manual_event()?;
+    while shutdown.is_running() {
         // SAFETY: Zero-initialized `OVERLAPPED` with manual-reset event handle.
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = ev.raw();
 
-        // SAFETY: `pipe.raw()` is a freshly created overlapped pipe instance.
-        let connect_ok = unsafe { ConnectNamedPipe(pipe.raw(), &raw mut ov) };
+        // SAFETY: `current_pipe.raw()` is a freshly created overlapped pipe instance.
+        let connect_ok = unsafe { ConnectNamedPipe(current_pipe.raw(), &raw mut ov) };
         let connected = if connect_ok != FALSE {
             true
         } else {
@@ -353,57 +406,51 @@ pub fn run_pipe_server(
             if err == ERROR_PIPE_CONNECTED {
                 true
             } else if err == ERROR_IO_PENDING {
-                let mut is_connected = false;
-                loop {
-                    // SAFETY: Poll event every 250ms so `running=false` shuts down promptly.
-                    let wait = unsafe { WaitForSingleObject(ev.raw(), 250) };
-                    if wait == WAIT_OBJECT_0 {
-                        let mut dummy: u32 = 0;
-                        // SAFETY: `ev` signaled connection completion.
-                        let ok = unsafe {
-                            GetOverlappedResult(pipe.raw(), &raw const ov, &raw mut dummy, FALSE)
-                        };
-                        is_connected = ok != FALSE;
-                        break;
-                    }
-                    if wait == WAIT_TIMEOUT {
-                        if !running.load(Ordering::SeqCst) {
-                            // SAFETY: Cancel pending `ConnectNamedPipe` and synchronize before `ov` drops.
-                            unsafe {
-                                CancelIoEx(pipe.raw(), &raw const ov);
-                                let mut dummy: u32 = 0;
-                                GetOverlappedResult(pipe.raw(), &raw const ov, &raw mut dummy, TRUE);
-                            }
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    // SAFETY: Unexpected wait failure; cancel overlapped connect before dropping `ov`.
+                let handles = [ev.raw(), shutdown.event_raw()];
+                // SAFETY: Block with INFINITE timeout (0 idle wakeups) until connect or shutdown event fires.
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    let mut dummy: u32 = 0;
+                    // SAFETY: `ev` signaled connection completion.
                     unsafe {
-                        CancelIoEx(pipe.raw(), &raw const ov);
-                        let mut dummy: u32 = 0;
-                        GetOverlappedResult(pipe.raw(), &raw const ov, &raw mut dummy, TRUE);
+                        GetOverlappedResult(current_pipe.raw(), &raw const ov, &raw mut dummy, FALSE)
+                            != FALSE
                     }
-                    break;
+                } else {
+                    // SAFETY: Shutdown or wait error; cancel pending `ConnectNamedPipe` before `ov` drops.
+                    unsafe {
+                        CancelIoEx(current_pipe.raw(), &raw const ov);
+                        let mut dummy: u32 = 0;
+                        GetOverlappedResult(current_pipe.raw(), &raw const ov, &raw mut dummy, TRUE);
+                    }
+                    if !shutdown.is_running() || wait == WAIT_OBJECT_0 + 1 {
+                        return Ok(());
+                    }
+                    false
                 }
-                is_connected
             } else {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
         };
 
         if !connected {
+            current_pipe = create_pipe_instance_cached(&pipe_w, &sd)?;
             continue;
         }
+
+        // Create the next listener BEFORE dispatching the connected handle to eliminate
+        // the transient 0-instance ERROR_FILE_NOT_FOUND window for concurrent clients.
+        let next_pipe = create_pipe_instance_cached(&pipe_w, &sd)?;
+        let accepted = std::mem::replace(&mut current_pipe, next_pipe);
 
         if active_clients.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
             tracing::warn!(
                 "Max concurrent IPC clients ({}) reached, dropping Named Pipe client.",
                 MAX_CONCURRENT_CLIENTS
             );
-            // SAFETY: `pipe.raw()` is connected; disconnect before closing.
+            // SAFETY: `accepted.raw()` is connected; disconnect before closing.
             unsafe {
-                DisconnectNamedPipe(pipe.raw());
+                DisconnectNamedPipe(accepted.raw());
             }
             continue;
         }
@@ -419,7 +466,7 @@ pub fn run_pipe_server(
                 }
             }
             let _guard = ClientGuard(clients_counter);
-            handle_pipe_client(pipe, daemon_clone);
+            handle_pipe_client(accepted, daemon_clone);
         });
     }
 
@@ -496,8 +543,7 @@ pub fn send_request_to(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, RwLock};
 
     use crate::backend::windows::ec_transport::EcTransport;
     use crate::backend::windows::power::{WinPlatformOps, WinPowerSnapshot};
@@ -591,18 +637,18 @@ mod tests {
     fn test_windows_named_pipe_roundtrip() {
         let pipe_name = format!(r"\\.\pipe\mechrevo-ctl-test-{}", std::process::id());
         let backend = Box::new(WindowsBackend::new(PipeMockEc::new(), PipeMockOps));
-        let daemon = Arc::new(Mutex::new(MechrevoDaemon::with_backend(
+        let daemon = Arc::new(RwLock::new(MechrevoDaemon::with_backend(
             backend,
             &pipe_name,
             None,
         )));
-        let running = Arc::new(AtomicBool::new(true));
+        let shutdown = PipeShutdownSignal::new().expect("create shutdown signal");
 
         let server_pipe = pipe_name.clone();
         let server_daemon = daemon.clone();
-        let server_running = running.clone();
+        let server_shutdown = shutdown.clone();
         let handle = thread::spawn(move || {
-            run_pipe_server(&server_pipe, server_daemon, server_running).unwrap();
+            run_pipe_server(&server_pipe, server_daemon, server_shutdown).unwrap();
         });
 
         // Wait briefly for server to create initial pipe instance.
@@ -612,7 +658,7 @@ mod tests {
                 info_resp = Some(r);
                 break;
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(20));
         }
         let info_resp = info_resp.expect("Named Pipe client should connect and receive GetInfo");
         assert!(info_resp.success);
@@ -646,7 +692,13 @@ mod tests {
         .unwrap();
         assert!(fan_resp.success);
 
-        running.store(false, Ordering::SeqCst);
+        let stop_start = Instant::now();
+        shutdown.trigger();
         handle.join().expect("Named Pipe server must exit cleanly");
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(200),
+            "Event-driven shutdown must wake immediately, took {:?}",
+            stop_start.elapsed()
+        );
     }
 }
