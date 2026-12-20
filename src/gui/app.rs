@@ -62,6 +62,8 @@ pub struct MechrevoGuiApp {
     auto_refresh: bool,
     custom_battery_th: u32,
     custom_kbd_br: u32,
+    last_hw_battery_th: Option<u32>,
+    last_hw_kbd_br: Option<u32>,
     is_loading: bool,
     active_tab: GuiTab,
     phase2_loaded_once: bool,
@@ -275,6 +277,8 @@ impl MechrevoGuiApp {
             auto_refresh: ui_prefs.auto_refresh,
             custom_battery_th: 80,
             custom_kbd_br: 50,
+            last_hw_battery_th: None,
+            last_hw_kbd_br: None,
             is_loading: false,
             active_tab: GuiTab::Performance,
             phase2_loaded_once: false,
@@ -435,8 +439,8 @@ fn render_nav_item(
             egui::pos2(rect.left() + 10.0 + 7.5, rect.center().y),
             Vec2::splat(15.0),
         );
-        let uri = format!("bytes://mechrevo_icon_{icon_name}.svg");
-        egui::Image::from_bytes(uri, icon_svg.as_bytes())
+        let _ = icon_name;
+        egui::Image::from_bytes(icons::canonical_svg_uri(icon_svg), icon_svg.as_bytes())
             .tint(icon_tint)
             .paint_at(ui, icon_rect);
 
@@ -711,8 +715,20 @@ impl eframe::App for MechrevoGuiApp {
             self.is_loading = false;
             match res {
                 IpcResult::Info(info) => {
-                    self.custom_battery_th = info.battery_threshold.unwrap_or(self.custom_battery_th);
-                    self.custom_kbd_br = info.keyboard_brightness.unwrap_or(self.custom_kbd_br);
+                    // Only sync sliders when the hardware value itself changes, so background
+                    // telemetry polls do not overwrite an in-progress user drag.
+                    if let Some(th) = info.battery_threshold {
+                        if self.last_hw_battery_th != Some(th) {
+                            self.custom_battery_th = th;
+                            self.last_hw_battery_th = Some(th);
+                        }
+                    }
+                    if let Some(br) = info.keyboard_brightness {
+                        if self.last_hw_kbd_br != Some(br) {
+                            self.custom_kbd_br = br;
+                            self.last_hw_kbd_br = Some(br);
+                        }
+                    }
                     if !self.hosted_by_tray {
                         if let Some(ref mut disp) = self.display_info {
                             let target = if !self.startup_refresh_applied {
@@ -797,6 +813,12 @@ impl eframe::App for MechrevoGuiApp {
                 IpcResult::ActionResponse { success, message } => {
                     self.status_message = Some((message, !success, Instant::now()));
                 }
+                IpcResult::AutostartResult { success, message } => {
+                    if !success {
+                        self.autostart = is_autostart_enabled();
+                    }
+                    self.status_message = Some((message, !success, Instant::now()));
+                }
                 IpcResult::Error(err) => {
                     self.sysinfo_loading = false;
                     self.status_message = Some((err, true, Instant::now()));
@@ -804,26 +826,30 @@ impl eframe::App for MechrevoGuiApp {
             }
         }
 
-        // Keyboard shortcuts
+        // Keyboard shortcuts (require empty modifiers for bare keys so Ctrl+B / Alt+1 do not collide).
         if !ctx.wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+            let no_mods = ctx.input(|i| i.modifiers.is_none());
+            if no_mods && ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
                 let _ = self.action_tx.send(IpcAction::SetProfile("turbo".to_string()));
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
+            if no_mods && ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
                 let _ = self.action_tx.send(IpcAction::SetProfile("balanced".to_string()));
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
+            if no_mods && ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
                 let _ = self.action_tx.send(IpcAction::SetProfile("office".to_string()));
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::B)) {
+            if no_mods && ctx.input(|i| i.key_pressed(egui::Key::B)) {
                 let current_boost = self.info.as_ref().and_then(|i| i.fan_boost).unwrap_or(false);
                 let _ = self.action_tx.send(IpcAction::SetFanBoost(!current_boost));
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::F5) || (i.modifiers.ctrl && i.key_pressed(egui::Key::R))) {
+            if ctx.input(|i| {
+                (i.modifiers.is_none() && i.key_pressed(egui::Key::F5))
+                    || (i.modifiers.ctrl && i.key_pressed(egui::Key::R))
+            }) {
                 self.is_loading = true;
                 let _ = self.action_tx.send(IpcAction::Refresh);
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if no_mods && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.status_message = None;
             }
         }
@@ -842,7 +868,7 @@ impl eframe::App for MechrevoGuiApp {
         // Live system theme tracking when ThemePreference::System is active.
         let frame_system_theme = frame.info().system_theme;
         if self.theme_pref == theme::ThemePreference::System
-            && self.last_system_theme_check.elapsed() >= Duration::from_secs(2)
+            && self.last_system_theme_check.elapsed() >= Duration::from_secs(5)
         {
             self.last_system_theme_check = Instant::now();
             let next_resolved =

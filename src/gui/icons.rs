@@ -1,5 +1,7 @@
 //! High-fidelity SVG vector icons and rendering utilities, eliminating Unicode/Emoji dependencies.
 
+use std::sync::OnceLock;
+
 use eframe::egui::{self, Color32, Image, Response, Sense, Stroke, Vec2};
 
 use super::theme;
@@ -44,16 +46,39 @@ pub const SVG_PALETTE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox
 
 pub const SVG_INFO: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>"#;
 
+/// Returns a stable static URI for known SVG icon constants so identical SVGs share one texture
+/// cache entry without per-frame `format!` heap allocations.
+pub fn canonical_svg_uri(svg_str: &'static str) -> &'static str {
+    match svg_str {
+        SVG_CHECK => "bytes://mechrevo_icon_check.svg",
+        SVG_ALERT_TRIANGLE => "bytes://mechrevo_icon_alert_triangle.svg",
+        SVG_CLOSE => "bytes://mechrevo_icon_close.svg",
+        SVG_CPU => "bytes://mechrevo_icon_cpu.svg",
+        SVG_GPU => "bytes://mechrevo_icon_gpu.svg",
+        SVG_FAN => "bytes://mechrevo_icon_fan.svg",
+        SVG_BATTERY => "bytes://mechrevo_icon_battery.svg",
+        SVG_BATTERY_CHARGING => "bytes://mechrevo_icon_battery_charging.svg",
+        SVG_KEYBOARD => "bytes://mechrevo_icon_keyboard.svg",
+        SVG_SPEEDOMETER => "bytes://mechrevo_icon_speedometer.svg",
+        SVG_REFRESH => "bytes://mechrevo_icon_refresh.svg",
+        SVG_AC_PLUG => "bytes://mechrevo_icon_ac_plug.svg",
+        SVG_ACTIVITY => "bytes://mechrevo_icon_activity.svg",
+        SVG_SLIDERS => "bytes://mechrevo_icon_sliders.svg",
+        SVG_PALETTE => "bytes://mechrevo_icon_palette.svg",
+        SVG_INFO => "bytes://mechrevo_icon_info.svg",
+        _ => "bytes://mechrevo_icon_custom.svg",
+    }
+}
+
 /// Renders an SVG icon with customizable size and color tint.
 pub fn render_svg(
     ui: &mut egui::Ui,
-    name: &'static str,
+    _name: &'static str,
     svg_str: &'static str,
     size: Vec2,
     tint: Color32,
 ) -> Response {
-    let uri = format!("bytes://mechrevo_icon_{}.svg", name);
-    let image = Image::from_bytes(uri, svg_str.as_bytes())
+    let image = Image::from_bytes(canonical_svg_uri(svg_str), svg_str.as_bytes())
         .fit_to_exact_size(size)
         .tint(tint);
     ui.add(image)
@@ -80,9 +105,8 @@ pub fn render_badge(
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = Vec2::new(8.0, 2.5);
         ui.spacing_mut().item_spacing.x = 4.0;
-        let btn = if let Some((name, svg)) = icon {
-            let uri = format!("bytes://mechrevo_icon_{name}.svg");
-            let image = Image::from_bytes(uri, svg.as_bytes())
+        let btn = if let Some((_name, svg)) = icon {
+            let image = Image::from_bytes(canonical_svg_uri(svg), svg.as_bytes())
                 .fit_to_exact_size(Vec2::splat(11.0))
                 .tint(fg);
             egui::Button::image_and_text(image, label)
@@ -104,14 +128,13 @@ pub fn render_badge(
 pub fn render_icon_button(
     ui: &mut egui::Ui,
     label: impl Into<egui::WidgetText>,
-    icon_name: &'static str,
+    _icon_name: &'static str,
     icon_svg: &'static str,
     icon_size: Vec2,
     tint: Color32,
     small: bool,
 ) -> Response {
-    let uri = format!("bytes://mechrevo_icon_{icon_name}.svg");
-    let image = Image::from_bytes(uri, icon_svg.as_bytes())
+    let image = Image::from_bytes(canonical_svg_uri(icon_svg), icon_svg.as_bytes())
         .fit_to_exact_size(icon_size)
         .tint(tint);
     let mut btn = egui::Button::image_and_text(image, label);
@@ -131,21 +154,41 @@ pub fn decode_png_rgba(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((icon.rgba, icon.width, icon.height))
 }
 
-/// Decodes the embedded official app logo PNG into top-down RGBA8 pixels.
+/// Decodes and caches the embedded official app logo PNG into top-down RGBA8 pixels.
 pub fn load_app_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
-    decode_png_rgba(APP_LOGO_PNG)
+    static LOGO_CACHE: OnceLock<Option<(Vec<u8>, u32, u32)>> = OnceLock::new();
+    LOGO_CACHE.get_or_init(|| decode_png_rgba(APP_LOGO_PNG)).clone()
 }
 
-/// Decodes the active performance profile's official tray PNG icon (or fallback badge) into top-down RGBA8 pixels.
+/// Decodes and caches the active performance profile's official tray PNG icon (or fallback badge).
 pub fn load_tray_icon_rgba(profile: &str) -> (Vec<u8>, u32, u32) {
-    let primary_png = match profile {
-        "turbo" => TRAY_TURBO_PNG,
-        "office" => TRAY_OFFICE_PNG,
-        _ => TRAY_BALANCED_PNG,
-    };
-    decode_png_rgba(primary_png)
-        .or_else(|| decode_png_rgba(APP_LOGO_PNG))
-        .unwrap_or_else(|| (super::tray::generate_tray_icon_rgba(profile), 32, 32))
+    static OFFICE_CACHE: OnceLock<(Vec<u8>, u32, u32)> = OnceLock::new();
+    static BALANCED_CACHE: OnceLock<(Vec<u8>, u32, u32)> = OnceLock::new();
+    static TURBO_CACHE: OnceLock<(Vec<u8>, u32, u32)> = OnceLock::new();
+
+    match profile {
+        "turbo" => TURBO_CACHE
+            .get_or_init(|| {
+                decode_png_rgba(TRAY_TURBO_PNG)
+                    .or_else(load_app_logo_rgba)
+                    .unwrap_or_else(|| (super::tray::generate_tray_icon_rgba("turbo"), 32, 32))
+            })
+            .clone(),
+        "office" => OFFICE_CACHE
+            .get_or_init(|| {
+                decode_png_rgba(TRAY_OFFICE_PNG)
+                    .or_else(load_app_logo_rgba)
+                    .unwrap_or_else(|| (super::tray::generate_tray_icon_rgba("office"), 32, 32))
+            })
+            .clone(),
+        _ => BALANCED_CACHE
+            .get_or_init(|| {
+                decode_png_rgba(TRAY_BALANCED_PNG)
+                    .or_else(load_app_logo_rgba)
+                    .unwrap_or_else(|| (super::tray::generate_tray_icon_rgba("balanced"), 32, 32))
+            })
+            .clone(),
+    }
 }
 
 /// Converts packed RGBA8 pixels `[R, G, B, A]` into StatusNotifierItem ARGB32 network byte order `[A, R, G, B]`.
@@ -239,6 +282,13 @@ mod tests {
             badge_width > 20.0 && badge_width < 200.0,
             "Badge must shrink-wrap its content in right_to_left layout, got width={badge_width}"
         );
+    }
+
+    #[test]
+    fn test_canonical_svg_uri_deduplicates_identical_svgs() {
+        assert_eq!(canonical_svg_uri(SVG_CHECK), "bytes://mechrevo_icon_check.svg");
+        assert_eq!(canonical_svg_uri(SVG_CPU), "bytes://mechrevo_icon_cpu.svg");
+        assert_ne!(canonical_svg_uri(SVG_CPU), canonical_svg_uri(SVG_GPU));
     }
 
     #[cfg(windows)]

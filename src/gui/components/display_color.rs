@@ -1,6 +1,7 @@
 //! Display color enhancement sliders, smooth 256-step calibration preview bar, and WCS ICC UI.
 
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 
@@ -36,12 +37,16 @@ pub fn render_display_color_tab(
     );
 }
 
+const COLOR_DRAG_SEND_INTERVAL: Duration = Duration::from_millis(50);
+
 fn render_enhancement_card(
     ui: &mut egui::Ui,
     settings: &mut DisplayColorSettings,
     action_tx: &Sender<IpcAction>,
 ) {
-    let mut dirty = false;
+    let mut dirty_immediate = false;
+    let mut slider_changed = false;
+    let mut slider_stopped = false;
     let mut reset_clicked = false;
     let mut toggle_clicked = false;
     let initial_enabled = settings.enabled;
@@ -89,7 +94,7 @@ fn render_enhancement_card(
                         p.accent_cyan,
                     ) {
                         settings.apply_preset(preset);
-                        dirty = true;
+                        dirty_immediate = true;
                     }
                 }
                 if settings.preset == ColorPreset::Custom {
@@ -109,13 +114,12 @@ fn render_enhancement_card(
             ui.add_space(12.0);
 
             // 7 responsive full-column sliders
-            let mut slider_changed = false;
             ui.columns(2, |cols| {
                 let col_w0 = cols[0].available_width();
                 let slider_w0 = (col_w0 - 148.0).clamp(110.0, 260.0);
                 cols[0].vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    slider_changed |= labeled_int_slider(
+                    let (c, s) = labeled_int_slider(
                         ui,
                         "亮度",
                         &mut settings.brightness,
@@ -123,7 +127,9 @@ fn render_enhancement_card(
                         "",
                         slider_w0,
                     );
-                    slider_changed |= labeled_u32_slider(
+                    slider_changed |= c;
+                    slider_stopped |= s;
+                    let (c, s) = labeled_u32_slider(
                         ui,
                         "色温",
                         &mut settings.color_temp_k,
@@ -131,7 +137,9 @@ fn render_enhancement_card(
                         " K",
                         slider_w0,
                     );
-                    slider_changed |= labeled_u32_slider(
+                    slider_changed |= c;
+                    slider_stopped |= s;
+                    let (c, s) = labeled_u32_slider(
                         ui,
                         "饱和度",
                         &mut settings.saturation_percent,
@@ -139,14 +147,18 @@ fn render_enhancement_card(
                         "%",
                         slider_w0,
                     );
-                    slider_changed |= labeled_gamma_slider(ui, &mut settings.gamma, slider_w0);
+                    slider_changed |= c;
+                    slider_stopped |= s;
+                    let (c, s) = labeled_gamma_slider(ui, &mut settings.gamma, slider_w0);
+                    slider_changed |= c;
+                    slider_stopped |= s;
                 });
 
                 let col_w1 = cols[1].available_width();
                 let slider_w1 = (col_w1 - 148.0).clamp(110.0, 260.0);
                 cols[1].vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    slider_changed |= labeled_u32_slider(
+                    let (c, s) = labeled_u32_slider(
                         ui,
                         "红色增益",
                         &mut settings.red_percent,
@@ -154,7 +166,9 @@ fn render_enhancement_card(
                         "%",
                         slider_w1,
                     );
-                    slider_changed |= labeled_u32_slider(
+                    slider_changed |= c;
+                    slider_stopped |= s;
+                    let (c, s) = labeled_u32_slider(
                         ui,
                         "绿色增益",
                         &mut settings.green_percent,
@@ -162,7 +176,9 @@ fn render_enhancement_card(
                         "%",
                         slider_w1,
                     );
-                    slider_changed |= labeled_u32_slider(
+                    slider_changed |= c;
+                    slider_stopped |= s;
+                    let (c, s) = labeled_u32_slider(
                         ui,
                         "蓝色增益",
                         &mut settings.blue_percent,
@@ -170,6 +186,8 @@ fn render_enhancement_card(
                         "%",
                         slider_w1,
                     );
+                    slider_changed |= c;
+                    slider_stopped |= s;
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new("实时调节屏幕色温、伽马与饱和度，不修改磁盘校色文件。")
@@ -180,23 +198,34 @@ fn render_enhancement_card(
                 });
             });
 
-            if slider_changed {
+            if slider_changed || slider_stopped {
                 settings.enabled = true;
                 settings.preset = ColorPreset::Custom;
-                dirty = true;
             }
         },
     );
 
     if reset_clicked {
         settings.apply_preset(ColorPreset::Standard);
-        dirty = true;
+        dirty_immediate = true;
     } else if toggle_clicked {
         settings.enabled = !settings.enabled;
-        dirty = true;
+        dirty_immediate = true;
     }
 
-    if dirty {
+    let throttle_id = egui::Id::new("display_color_last_send_at");
+    let now = Instant::now();
+    let should_send = if dirty_immediate || slider_stopped {
+        true
+    } else if slider_changed {
+        let last = ui.ctx().memory(|m| m.data.get_temp::<Instant>(throttle_id));
+        last.is_none_or(|t| now.duration_since(t) >= COLOR_DRAG_SEND_INTERVAL)
+    } else {
+        false
+    };
+
+    if should_send {
+        ui.ctx().memory_mut(|m| m.data.insert_temp(throttle_id, now));
         let _ = action_tx.send(IpcAction::ApplyDisplayColor(settings.clamped()));
     }
 }
@@ -208,9 +237,10 @@ fn labeled_int_slider(
     range: std::ops::RangeInclusive<i32>,
     suffix: &str,
     slider_width: f32,
-) -> bool {
+) -> (bool, bool) {
     let p = theme::of(ui);
     let mut changed = false;
+    let mut stopped = false;
     ui.horizontal(|ui| {
         ui.add_sized(
             [68.0, 20.0],
@@ -227,12 +257,11 @@ fn labeled_int_slider(
                     .suffix(suffix)
                     .clamp_to_range(true),
             );
-            if resp.changed() {
-                changed = true;
-            }
+            changed = resp.changed();
+            stopped = resp.drag_stopped();
         });
     });
-    changed
+    (changed, stopped)
 }
 
 fn labeled_u32_slider(
@@ -242,9 +271,10 @@ fn labeled_u32_slider(
     range: std::ops::RangeInclusive<u32>,
     suffix: &str,
     slider_width: f32,
-) -> bool {
+) -> (bool, bool) {
     let p = theme::of(ui);
     let mut changed = false;
+    let mut stopped = false;
     ui.horizontal(|ui| {
         ui.add_sized(
             [68.0, 20.0],
@@ -261,17 +291,17 @@ fn labeled_u32_slider(
                     .suffix(suffix)
                     .clamp_to_range(true),
             );
-            if resp.changed() {
-                changed = true;
-            }
+            changed = resp.changed();
+            stopped = resp.drag_stopped();
         });
     });
-    changed
+    (changed, stopped)
 }
 
-fn labeled_gamma_slider(ui: &mut egui::Ui, gamma: &mut f32, slider_width: f32) -> bool {
+fn labeled_gamma_slider(ui: &mut egui::Ui, gamma: &mut f32, slider_width: f32) -> (bool, bool) {
     let p = theme::of(ui);
     let mut changed = false;
+    let mut stopped = false;
     ui.horizontal(|ui| {
         ui.add_sized(
             [68.0, 20.0],
@@ -289,12 +319,11 @@ fn labeled_gamma_slider(ui: &mut egui::Ui, gamma: &mut f32, slider_width: f32) -
                     .step_by(0.05)
                     .clamp_to_range(true),
             );
-            if resp.changed() {
-                changed = true;
-            }
+            changed = resp.changed();
+            stopped = resp.drag_stopped();
         });
     });
-    changed
+    (changed, stopped)
 }
 
 fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
@@ -313,35 +342,68 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
     }
 }
 
-fn preview_color(base: (f32, f32, f32), s: &DisplayColorSettings) -> Color32 {
-    if !s.enabled {
-        return Color32::from_rgb(
-            (base.0 * 255.0).round() as u8,
-            (base.1 * 255.0).round() as u8,
-            (base.2 * 255.0).round() as u8,
+/// Precomputed per-frame color transform constants hoisted outside the 256-step preview loop.
+#[derive(Clone, Copy, Debug)]
+struct ColorPreviewTransform {
+    enabled: bool,
+    matrix: [f32; 25],
+    inv_gamma: f32,
+    bright: f32,
+    gains: (f32, f32, f32),
+}
+
+impl ColorPreviewTransform {
+    fn from_settings(s: &DisplayColorSettings) -> Self {
+        if !s.enabled {
+            return Self {
+                enabled: false,
+                matrix: [0.0; 25],
+                inv_gamma: 1.0,
+                bright: 0.0,
+                gains: (1.0, 1.0, 1.0),
+            };
+        }
+        let matrix = build_saturation_matrix(s);
+        let inv_gamma = 1.0 / s.gamma.clamp(0.50, 2.50);
+        let bright = (s.brightness as f32) * 0.004;
+        let (kr, kg, kb) = kelvin_to_rgb_gains(s.color_temp_k);
+        let gains = (
+            kr * (s.red_percent as f32 / 100.0),
+            kg * (s.green_percent as f32 / 100.0),
+            kb * (s.blue_percent as f32 / 100.0),
         );
+        Self {
+            enabled: true,
+            matrix,
+            inv_gamma,
+            bright,
+            gains,
+        }
     }
-    let m = build_saturation_matrix(s);
-    let r_sat = (base.0 * m[0] + base.1 * m[5] + base.2 * m[10]).clamp(0.0, 1.0);
-    let g_sat = (base.0 * m[1] + base.1 * m[6] + base.2 * m[11]).clamp(0.0, 1.0);
-    let b_sat = (base.0 * m[2] + base.1 * m[7] + base.2 * m[12]).clamp(0.0, 1.0);
 
-    let inv_gamma = 1.0 / s.gamma.clamp(0.50, 2.50);
-    let bright = (s.brightness as f32) * 0.004;
-    let (kr, kg, kb) = kelvin_to_rgb_gains(s.color_temp_k);
-    let gr = kr * (s.red_percent as f32 / 100.0);
-    let gg = kg * (s.green_percent as f32 / 100.0);
-    let gb = kb * (s.blue_percent as f32 / 100.0);
+    fn apply(&self, base: (f32, f32, f32)) -> Color32 {
+        if !self.enabled {
+            return Color32::from_rgb(
+                (base.0 * 255.0).round() as u8,
+                (base.1 * 255.0).round() as u8,
+                (base.2 * 255.0).round() as u8,
+            );
+        }
+        let m = &self.matrix;
+        let r_sat = (base.0 * m[0] + base.1 * m[5] + base.2 * m[10]).clamp(0.0, 1.0);
+        let g_sat = (base.0 * m[1] + base.1 * m[6] + base.2 * m[11]).clamp(0.0, 1.0);
+        let b_sat = (base.0 * m[2] + base.1 * m[7] + base.2 * m[12]).clamp(0.0, 1.0);
 
-    let r = (r_sat.powf(inv_gamma) * gr + bright).clamp(0.0, 1.0);
-    let g = (g_sat.powf(inv_gamma) * gg + bright).clamp(0.0, 1.0);
-    let b = (b_sat.powf(inv_gamma) * gb + bright).clamp(0.0, 1.0);
+        let r = (r_sat.powf(self.inv_gamma) * self.gains.0 + self.bright).clamp(0.0, 1.0);
+        let g = (g_sat.powf(self.inv_gamma) * self.gains.1 + self.bright).clamp(0.0, 1.0);
+        let b = (b_sat.powf(self.inv_gamma) * self.gains.2 + self.bright).clamp(0.0, 1.0);
 
-    Color32::from_rgb(
-        (r * 255.0).round() as u8,
-        (g * 255.0).round() as u8,
-        (b * 255.0).round() as u8,
-    )
+        Color32::from_rgb(
+            (r * 255.0).round() as u8,
+            (g * 255.0).round() as u8,
+            (b * 255.0).round() as u8,
+        )
+    }
 }
 
 fn render_color_preview_bar(ui: &mut egui::Ui, settings: &DisplayColorSettings) {
@@ -351,6 +413,7 @@ fn render_color_preview_bar(ui: &mut egui::Ui, settings: &DisplayColorSettings) 
         return;
     }
 
+    let xform = ColorPreviewTransform::from_settings(settings);
     const STEPS: usize = 256;
     let step_w = rect.width() / (STEPS as f32);
     let painter = ui.painter();
@@ -363,7 +426,7 @@ fn render_color_preview_bar(ui: &mut egui::Ui, settings: &DisplayColorSettings) 
             let lum = (t - 0.70) / 0.30;
             (lum, lum, lum)
         };
-        let color = preview_color(base, settings);
+        let color = xform.apply(base);
         let x0 = rect.left() + (i as f32) * step_w;
         let seg = egui::Rect::from_min_max(
             egui::pos2(x0, rect.top()),
@@ -456,4 +519,27 @@ fn render_icc_card(
             .on_hover_text(&selected.path);
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_color_preview_transform_matches_neutral_and_reading() {
+        let neutral = DisplayColorSettings::default();
+        let x_neutral = ColorPreviewTransform::from_settings(&neutral);
+        assert_eq!(x_neutral.apply((0.5, 0.5, 0.5)), Color32::from_rgb(128, 128, 128));
+
+        let mut reading = DisplayColorSettings::default();
+        reading.apply_preset(ColorPreset::Reading);
+        let x_reading = ColorPreviewTransform::from_settings(&reading);
+        let c = x_reading.apply((1.0, 1.0, 1.0));
+        assert!(
+            c.r() > c.b(),
+            "Reading preset must warm white point (R={} > B={})",
+            c.r(),
+            c.b()
+        );
+    }
 }

@@ -154,7 +154,10 @@ pub fn render_pill_button(
         .scope(|ui| {
             ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
             let mut btn = if is_active {
-                let image = egui::Image::from_bytes("bytes://mechrevo_pill_check.svg", icons::SVG_CHECK.as_bytes())
+                let image = egui::Image::from_bytes(
+                    icons::canonical_svg_uri(icons::SVG_CHECK),
+                    icons::SVG_CHECK.as_bytes(),
+                )
                     .fit_to_exact_size(Vec2::splat(11.0))
                     .tint(accent_color);
                 egui::Button::image_and_text(image, text)

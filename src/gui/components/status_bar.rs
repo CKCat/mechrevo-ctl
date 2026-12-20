@@ -7,23 +7,47 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 use crate::gui::icons;
 use crate::gui::theme;
 
-/// Formats raw IPC result messages into human-friendly Chinese titles and guidance.
+/// Formats raw IPC result messages into human-friendly Chinese titles and platform-accurate guidance.
 pub fn format_status_message(raw: &str, is_err: bool) -> (String, Option<String>) {
+    format_status_message_for_platform(raw, is_err, cfg!(windows))
+}
+
+/// Platform-parameterized message formatter (testable across Windows and Linux semantics).
+pub fn format_status_message_for_platform(
+    raw: &str,
+    is_err: bool,
+    is_windows: bool,
+) -> (String, Option<String>) {
     if is_err {
         if raw.contains("charge_control") || raw.contains("Battery") || raw.contains("battery") {
+            let hint = if is_windows {
+                "请确认 MechrevoCtld 服务与 UWACPIDriver 驱动正常运行，或以管理员权限重试"
+            } else {
+                "当前 Linux 内核未挂载 Uniwill/Tuxedo 电池扩展驱动，可运行 sudo ./scripts/linux/setup-tuxedo-drivers.sh 激活"
+            };
             (
                 "电池充电养护阈值配置失败: 硬件节点不可用".to_string(),
-                Some("当前 Linux 内核未挂载 Uniwill/Tuxedo 电池扩展驱动，可运行 sudo ./scripts/linux/setup-tuxedo-drivers.sh 激活".to_string()),
+                Some(hint.to_string()),
             )
         } else if raw.contains("fan_boost") || raw.contains("Fan boost") || raw.contains("fan-boost") {
+            let hint = if is_windows {
+                "请确认 MechrevoCtld 服务与 UWACPIDriver 驱动正常运行，且官方 GCUBridge 服务已停止"
+            } else {
+                "请在终端运行 sudo ./scripts/linux/setup-tuxedo-drivers.sh 激活 EC 强冷控制"
+            };
             (
                 "散热强冷配置失败: 硬件节点不可用".to_string(),
-                Some("请在终端运行 sudo ./scripts/linux/setup-tuxedo-drivers.sh 激活 EC 强冷控制".to_string()),
+                Some(hint.to_string()),
             )
         } else if raw.contains("Permission denied") {
+            let hint = if is_windows {
+                "请确认 MechrevoCtld 服务正在运行，或以管理员身份运行"
+            } else {
+                "请确保 mechrevo-ctld 守护进程正在以 root 身份运行"
+            };
             (
                 "操作权限不足: 请求被系统拒绝".to_string(),
-                Some("请确保 mechrevo-ctld 守护进程正在以 root 身份运行".to_string()),
+                Some(hint.to_string()),
             )
         } else {
             (
@@ -32,19 +56,39 @@ pub fn format_status_message(raw: &str, is_err: bool) -> (String, Option<String>
             )
         }
     } else if raw.contains("Successfully applied profile 'turbo'") {
+        let title = if is_windows {
+            "已成功切换至【狂暴满血模式】"
+        } else {
+            "已成功切换至【狂暴满血模式】(CPU 105W / GPU 140W)"
+        };
         (
-            "已成功切换至【狂暴满血模式】(CPU 105W / GPU 140W)".to_string(),
+            title.to_string(),
             Some("散热由 EC 固件智能接管，如需极速降温可随时按键 [B] 开启 100% 强冷".to_string()),
         )
     } else if raw.contains("Successfully applied profile 'balanced'") {
+        let title = if is_windows {
+            "已成功切换至【日常平衡模式】"
+        } else {
+            "已成功切换至【日常平衡模式】(CPU 75W / GPU 115W)"
+        };
         (
-            "已成功切换至【日常平衡模式】(CPU 75W / GPU 115W)".to_string(),
+            title.to_string(),
             Some("独显空载自然沉入 PCIe RTD3 D3cold 深度休眠，兼顾性能与整机能效".to_string()),
         )
     } else if raw.contains("Successfully applied profile 'office'") {
+        let title = if is_windows {
+            "已成功切换至【办公静音模式】"
+        } else {
+            "已成功切换至【办公静音模式】(CPU 45W / 独显 D3cold 断电 0W)"
+        };
+        let detail = if is_windows {
+            "优先降低整机功耗与风扇噪音，延长电池续航"
+        } else {
+            "核心调频锁定节能 EPP，最大限度减少机身发热并延长电池续航"
+        };
         (
-            "已成功切换至【办公静音模式】(CPU 45W / 独显 D3cold 断电 0W)".to_string(),
-            Some("核心调频锁定节能 EPP，最大限度减少机身发热并延长电池续航".to_string()),
+            title.to_string(),
+            Some(detail.to_string()),
         )
     } else if raw.contains("Battery charge threshold set to") || raw.contains("Battery threshold") {
         let th = raw
@@ -274,14 +318,31 @@ mod tests {
         assert_eq!(title, "已成功配置电池充电养护阈值: 80%");
         assert!(detail.unwrap().contains("state.json"));
 
-        // Error scenarios
-        let (title, detail) = format_status_message("Hardware sysfs node or interface not accessible: Sysfs node not found: /sys/class/power_supply/BAT0/charge_control_end_threshold", true);
+        // Error scenarios (Linux guidance)
+        let (title, detail) = format_status_message_for_platform("Hardware sysfs node or interface not accessible: Sysfs node not found: /sys/class/power_supply/BAT0/charge_control_end_threshold", true, false);
         assert_eq!(title, "电池充电养护阈值配置失败: 硬件节点不可用");
         assert!(detail.unwrap().contains("setup-tuxedo-drivers.sh"));
 
-        let (title, detail) = format_status_message("Permission denied when writing battery threshold", true);
+        let (title, detail) = format_status_message_for_platform("Permission denied when writing battery threshold", true, false);
         assert!(title.contains("电池充电养护阈值配置失败") || title.contains("权限不足"));
         assert!(detail.is_some());
+
+        // Windows error scenarios must not suggest Linux sudo/root/scripts
+        let (_, win_bat_hint) =
+            format_status_message_for_platform("Battery threshold write failed", true, true);
+        let win_bat_hint = win_bat_hint.unwrap();
+        assert!(win_bat_hint.contains("MechrevoCtld"));
+        assert!(!win_bat_hint.contains("sudo") && !win_bat_hint.contains("tuxedo"));
+
+        let (_, win_perm_hint) =
+            format_status_message_for_platform("Permission denied", true, true);
+        let win_perm_hint = win_perm_hint.unwrap();
+        assert!(win_perm_hint.contains("管理员"));
+        assert!(!win_perm_hint.contains("root"));
+
+        let (win_turbo_title, _) =
+            format_status_message_for_platform("Successfully applied profile 'turbo'", false, true);
+        assert!(!win_turbo_title.contains("105W"));
 
         // Phase 2 responses
         let (title, detail) = format_status_message("MUX mode set to 独显直连 (dgpu) (需重启电脑生效)", false);

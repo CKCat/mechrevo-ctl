@@ -117,12 +117,9 @@ impl UiThemePrefs {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(std::io::Error::other)?;
-        std::fs::write(path, json)
+        crate::config::atomic_write_file(path, json.as_bytes())
     }
 
     pub fn load_default() -> Self {
@@ -155,19 +152,27 @@ pub fn detect_system_is_dark(eframe_system_theme: Option<eframe::Theme>) -> bool
     #[cfg(windows)]
     {
         use std::ptr::null_mut;
+        use std::sync::OnceLock;
         use windows_sys::Win32::Foundation::ERROR_SUCCESS;
         use windows_sys::Win32::System::Registry::{
             HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
         };
 
-        let subkey_w: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let val_w: Vec<u16> = "AppsUseLightTheme"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        static SUBKEY_W: OnceLock<Vec<u16>> = OnceLock::new();
+        static VAL_W: OnceLock<Vec<u16>> = OnceLock::new();
+
+        let subkey_w = SUBKEY_W.get_or_init(|| {
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect()
+        });
+        let val_w = VAL_W.get_or_init(|| {
+            "AppsUseLightTheme"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect()
+        });
         let mut dword: u32 = 0;
         let mut size: u32 = std::mem::size_of::<u32>() as u32;
         // SAFETY: Querying a REG_DWORD value from HKCU Personalize key into stack `dword`.

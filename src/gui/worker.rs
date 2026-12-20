@@ -53,6 +53,7 @@ pub enum IpcResult {
         icc_profiles: Vec<IccProfileEntry>,
     },
     ActionResponse { success: bool, message: String },
+    AutostartResult { success: bool, message: String },
     Error(String),
 }
 
@@ -183,24 +184,28 @@ pub fn send_ipc_payload(req: &IpcRequest) -> Result<IpcResponse, String> {
 }
 
 pub fn fetch_system_info() -> Result<SystemInfoReport, String> {
-    if let Ok(resp) = send_ipc_payload(&IpcRequest::GetInfo) {
-        if resp.success {
+    match send_ipc_payload(&IpcRequest::GetInfo) {
+        Ok(resp) if resp.success => {
             if let Some(ref msg) = resp.message {
                 if let Ok(report) = serde_json::from_str::<SystemInfoReport>(msg) {
                     return Ok(report);
                 }
             }
+            Err("后台返回的系统信息格式无效".to_string())
         }
-    }
-
-    // Fallback: Query Status for backward compatibility with running daemon
-    let resp = send_ipc_payload(&IpcRequest::Status)?;
-    if resp.success {
-        if let Some(ref msg) = resp.message {
-            return Ok(parse_status_text(msg));
+        // Only fall back to legacy `Status` when the daemon responded cleanly with !success
+        // (e.g. older daemon without `get_info`). Never double-issue a slow query on timeout/disconnect.
+        Ok(_) => {
+            let resp = send_ipc_payload(&IpcRequest::Status)?;
+            if resp.success {
+                if let Some(ref msg) = resp.message {
+                    return Ok(parse_status_text(msg));
+                }
+            }
+            Err(resp.error.unwrap_or_else(|| "获取硬件数据失败".to_string()))
         }
+        Err(e) => Err(e),
     }
-    Err(resp.error.unwrap_or_else(|| "获取硬件数据失败".to_string()))
 }
 
 fn collect_phase2_state() -> IpcResult {
@@ -470,16 +475,16 @@ pub fn spawn_worker(
                                 } else {
                                     "已关闭开机自启".to_string()
                                 };
-                                let _ = result_tx.send(IpcResult::ActionResponse {
+                                let _ = result_tx.send(IpcResult::AutostartResult {
                                     success: true,
                                     message: msg,
                                 });
                             }
                             Err(e) => {
-                                let _ = result_tx.send(IpcResult::Error(format!(
-                                    "配置开机自启失败: {}",
-                                    e
-                                )));
+                                let _ = result_tx.send(IpcResult::AutostartResult {
+                                    success: false,
+                                    message: format!("配置开机自启失败: {e}"),
+                                });
                             }
                         }
                         wake_ui();
