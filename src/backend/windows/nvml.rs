@@ -27,7 +27,7 @@ mod win_nvml {
         CM_Get_Device_ID_List_SizeW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
     };
     use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_PowerData, DEVPROPTYPE};
-    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::Power::CM_POWER_DATA;
 
@@ -212,6 +212,19 @@ mod win_nvml {
                     return None;
                 }
 
+                struct TempModule(HMODULE);
+                impl Drop for TempModule {
+                    fn drop(&mut self) {
+                        if !self.0.is_null() {
+                            // SAFETY: Releases `loaded` if symbol resolution or `nvmlInit_v2` fails.
+                            unsafe {
+                                let _ = FreeLibrary(self.0);
+                            }
+                        }
+                    }
+                }
+                let loaded_guard = TempModule(loaded);
+
                 // SAFETY: Resolving documented NVML C ABI exports from a valid loaded `nvml.dll`.
                 unsafe {
                     let init_ptr = GetProcAddress(loaded, c"nvmlInit_v2".as_ptr().cast())?;
@@ -250,6 +263,9 @@ mod win_nvml {
                     .map(|p| std::mem::transmute::<_, NvmlGetConstraintsFn>(p));
                     let get_clock = GetProcAddress(loaded, c"nvmlDeviceGetClockInfo".as_ptr().cast())
                         .map(|p| std::mem::transmute::<_, NvmlGetClockFn>(p));
+
+                    // Keep the module loaded for process lifetime alongside resolved function pointers.
+                    std::mem::forget(loaded_guard);
 
                     Some(NvmlApi {
                         _module: loaded,

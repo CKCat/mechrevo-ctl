@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Pipes::{
     WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
 };
 
 use crate::daemon::{IpcRequest, IpcResponse, MechrevoDaemon};
@@ -392,6 +392,10 @@ pub fn run_pipe_server(
     tracing::info!("IPC Named Pipe server listening on: {}", pipe_name);
 
     while shutdown.is_running() {
+        // SAFETY: `ev` is a valid manual-reset event reused across overlapped connects; reset before issuing the next call.
+        unsafe {
+            ResetEvent(ev.raw());
+        }
         // SAFETY: Zero-initialized `OVERLAPPED` with manual-reset event handle.
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = ev.raw();
