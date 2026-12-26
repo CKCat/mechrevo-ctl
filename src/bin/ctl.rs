@@ -23,7 +23,7 @@ use mechrevo::core::platform::{AcpiPlatformDriver, FanDriver, ProfileManager};
 
 #[derive(Parser, Debug)]
 #[command(name = "mechrevo-ctl")]
-#[command(about = "MECHREVO Laptop Hardware Control Utility for Linux (Rust Native)")]
+#[command(about = "MECHREVO Laptop Hardware Control Utility (Rust Native)")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -66,19 +66,19 @@ enum Commands {
         #[arg(long)]
         kbd_scan: bool,
     },
-    /// Query or switch display MUX mode via UEFI NVRAM (Windows; requires reboot)
+    /// Query or switch display MUX mode via UEFI NVRAM (requires reboot)
     Mux {
         /// Optional target mode: igpu, dgpu, hybrid
         #[arg(value_parser = ["igpu", "dgpu", "hybrid"])]
         mode: Option<String>,
     },
-    /// Query or set primary display refresh rate in Hz (Windows Session 1)
+    /// Query or set primary display refresh rate in Hz
     Refresh {
         /// Optional target refresh rate in Hz (e.g. 60, 165)
         #[arg(value_name = "HZ")]
         hz: Option<u32>,
     },
-    /// Query or control fast hardware switches and Windows device toggles
+    /// Query or control fast hardware switches and device toggles
     Switch {
         /// Switch name: win-lock, fn-lock, num-lock, usb-charger, ac-recovery, touchpad, camera, wifi, bluetooth
         name: Option<String>,
@@ -88,7 +88,7 @@ enum Commands {
     },
     /// Show detailed hardware inventory (CPU, GPU clocks, RAM, SSD SMART)
     Sysinfo,
-    /// Manage display color enhancement presets and WCS ICC monitor calibration (Windows Session 1)
+    /// Manage display color enhancement presets and ICC monitor calibration
     Color {
         /// Sub-action: status, preset, reset, icc
         action: Option<String>,
@@ -464,7 +464,7 @@ fn cmd_gui() -> Result<()> {
     }
 }
 
-fn cmd_mux(mode: Option<&str>) -> Result<()> {
+fn cmd_mux(ctx: &SysfsContext, mode: Option<&str>) -> Result<()> {
     match mode {
         None => {
             if let Some(resp) = send_ipc_command(&IpcRequest::GetMux) {
@@ -483,6 +483,7 @@ fn cmd_mux(mode: Option<&str>) -> Result<()> {
 
             #[cfg(windows)]
             {
+                let _ = ctx;
                 let backend = mechrevo::backend::windows::WindowsBackend::open()?;
                 let current = backend.get_mux_mode()?;
                 println!("[*] Current Display MUX Mode: {}", current);
@@ -490,9 +491,10 @@ fn cmd_mux(mode: Option<&str>) -> Result<()> {
             }
             #[cfg(not(windows))]
             {
-                Err(MechrevoError::HardwareInterface(
-                    "Display MUX control is only supported on Windows UEFI systems".to_string(),
-                ))
+                let backend = mechrevo::backend::linux::LinuxSysfsBackend::new(ctx.clone());
+                let current = backend.get_mux_mode()?;
+                println!("[*] Current Display MUX Mode: {}", current);
+                Ok(())
             }
         }
         Some(target_str) => {
@@ -509,6 +511,7 @@ fn cmd_mux(mode: Option<&str>) -> Result<()> {
 
             #[cfg(windows)]
             {
+                let _ = ctx;
                 ensure_direct_ec_write_safe()?;
                 let backend = mechrevo::backend::windows::WindowsBackend::open()?;
                 backend.set_mux_mode(target)?;
@@ -520,48 +523,41 @@ fn cmd_mux(mode: Option<&str>) -> Result<()> {
             }
             #[cfg(not(windows))]
             {
-                let _ = target;
-                Err(MechrevoError::HardwareInterface(
-                    "Display MUX control is only supported on Windows UEFI systems".to_string(),
-                ))
+                let backend = mechrevo::backend::linux::LinuxSysfsBackend::new(ctx.clone());
+                backend.set_mux_mode(target)?;
+                println!(
+                    "[+] Display MUX mode set to {} (已写入 UEFI 变量，请重启电脑生效)",
+                    target
+                );
+                Ok(())
             }
         }
     }
 }
 
 fn cmd_refresh(hz: Option<u32>) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use mechrevo::backend::windows::display::{
-            query_primary_display_refresh, set_primary_display_refresh,
-        };
-        match hz {
-            None => {
-                let info = query_primary_display_refresh()?;
-                let rates: Vec<String> = info.supported_hz.iter().map(|r| format!("{r} Hz")).collect();
-                println!(
-                    "[*] Primary Display: {}x{} @ {} Hz",
-                    info.width, info.height, info.current_hz
-                );
-                println!("    Supported Rates: {}", rates.join(", "));
-                Ok(())
-            }
-            Some(target_hz) => {
-                set_primary_display_refresh(target_hz)?;
-                let mut prefs = mechrevo::backend::windows::display::DisplayPrefs::load_default();
-                prefs.preferred_ac_hz = Some(target_hz);
-                let _ = prefs.save_default();
-                println!("[+] Primary display refresh rate set to {} Hz", target_hz);
-                Ok(())
-            }
+    use mechrevo::backend::windows::display::{
+        query_primary_display_refresh, set_primary_display_refresh,
+    };
+    match hz {
+        None => {
+            let info = query_primary_display_refresh()?;
+            let rates: Vec<String> = info.supported_hz.iter().map(|r| format!("{r} Hz")).collect();
+            println!(
+                "[*] Primary Display: {}x{} @ {} Hz",
+                info.width, info.height, info.current_hz
+            );
+            println!("    Supported Rates: {}", rates.join(", "));
+            Ok(())
         }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = hz;
-        Err(MechrevoError::HardwareInterface(
-            "Refresh rate CLI switching is only supported on Windows".to_string(),
-        ))
+        Some(target_hz) => {
+            set_primary_display_refresh(target_hz)?;
+            let mut prefs = mechrevo::backend::windows::display::DisplayPrefs::load_default();
+            prefs.preferred_ac_hz = Some(target_hz);
+            let _ = prefs.save_default();
+            println!("[+] Primary display refresh rate set to {} Hz", target_hz);
+            Ok(())
+        }
     }
 }
 
@@ -573,7 +569,7 @@ fn format_switch_state(val: Option<bool>) -> &'static str {
     }
 }
 
-fn read_all_switches() -> Result<HardwareSwitchesState> {
+fn read_all_switches(ctx: &SysfsContext) -> Result<HardwareSwitchesState> {
     let state = if let Some(resp) = send_ipc_command(&IpcRequest::GetSwitches) {
         if resp.success {
             if let Some(ref json) = resp.message {
@@ -590,25 +586,20 @@ fn read_all_switches() -> Result<HardwareSwitchesState> {
     } else {
         #[cfg(windows)]
         {
+            let _ = ctx;
             mechrevo::backend::windows::WindowsBackend::open()?.get_switches()
         }
         #[cfg(not(windows))]
         {
-            return Err(MechrevoError::HardwareInterface(
-                "Hardware switch controls are only supported on Windows".to_string(),
-            ));
+            mechrevo::backend::linux::LinuxSysfsBackend::new(ctx.clone()).get_switches()
         }
     };
 
-    #[cfg(windows)]
-    let state = {
-        let mut s = state;
-        if s.num_lock.is_none() {
-            s.num_lock = mechrevo::backend::windows::devices::get_num_lock_state();
-        }
-        s
-    };
-    Ok(state)
+    let mut s = state;
+    if s.num_lock.is_none() {
+        s.num_lock = mechrevo::backend::windows::devices::get_num_lock_state();
+    }
+    Ok(s)
 }
 
 fn print_switches_table(state: &HardwareSwitchesState) {
@@ -637,16 +628,16 @@ fn print_switches_table(state: &HardwareSwitchesState) {
     println!("==================================================");
 }
 
-fn cmd_switch(name: Option<&str>, state: Option<&str>) -> Result<()> {
+fn cmd_switch(ctx: &SysfsContext, name: Option<&str>, state: Option<&str>) -> Result<()> {
     let Some(name_str) = name else {
-        let all = read_all_switches()?;
+        let all = read_all_switches(ctx)?;
         print_switches_table(&all);
         return Ok(());
     };
 
     let sw: HardwareSwitch = name_str.parse()?;
     let Some(state_str) = state else {
-        let all = read_all_switches()?;
+        let all = read_all_switches(ctx)?;
         let val = match sw {
             HardwareSwitch::WinLock => all.win_lock,
             HardwareSwitch::FnLock => all.fn_lock,
@@ -665,19 +656,9 @@ fn cmd_switch(name: Option<&str>, state: Option<&str>) -> Result<()> {
     let enable = state_str == "on" || state_str == "1";
 
     if sw.is_session_local() {
-        #[cfg(windows)]
-        {
-            mechrevo::backend::windows::devices::set_num_lock_state(enable)?;
-            println!("[+] {} set to {}", sw.as_slug(), if enable { "on" } else { "off" });
-            return Ok(());
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = enable;
-            return Err(MechrevoError::HardwareInterface(
-                "NumLock control is only supported on Windows".to_string(),
-            ));
-        }
+        mechrevo::backend::windows::devices::set_num_lock_state(enable)?;
+        println!("[+] {} set to {}", sw.as_slug(), if enable { "on" } else { "off" });
+        return Ok(());
     }
 
     if let Some(resp) = send_ipc_command(&IpcRequest::SetSwitch {
@@ -711,10 +692,16 @@ fn cmd_switch(name: Option<&str>, state: Option<&str>) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (sw, enable);
-        Err(MechrevoError::HardwareInterface(
-            "Hardware switch controls are only supported on Windows".to_string(),
-        ))
+        let backend = mechrevo::backend::linux::LinuxSysfsBackend::new(ctx.clone());
+        backend.set_switch(sw, enable)?;
+        if sw.is_ec_persisted() {
+            let state_file = ctx.resolve(mechrevo::daemon::DEFAULT_STATE_FILE_PATH);
+            update_persisted_daemon_state(&state_file, |st| {
+                st.switches.set(sw, enable);
+            });
+        }
+        println!("[+] {} set to {}", sw.as_slug(), if enable { "on" } else { "off" });
+        Ok(())
     }
 }
 
@@ -722,7 +709,7 @@ fn format_gb(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
-fn cmd_sysinfo() -> Result<()> {
+fn cmd_sysinfo(ctx: &SysfsContext) -> Result<()> {
     let info: SystemHardwareInfo = if let Some(resp) = send_ipc_command(&IpcRequest::GetDetailedSysInfo) {
         if resp.success {
             if let Some(ref json) = resp.message {
@@ -738,13 +725,12 @@ fn cmd_sysinfo() -> Result<()> {
     } else {
         #[cfg(windows)]
         {
+            let _ = ctx;
             mechrevo::backend::windows::sysinfo::collect_system_hardware_info()?
         }
         #[cfg(not(windows))]
         {
-            return Err(MechrevoError::HardwareInterface(
-                "Detailed Windows sysinfo inventory is only supported on Windows".to_string(),
-            ));
+            mechrevo::backend::linux::collect_linux_system_hardware_info(ctx)?
         }
     };
 
@@ -949,10 +935,10 @@ fn main() {
             println!("{}", mechrevo::probe::run_probe(kbd_scan));
             Ok(())
         }
-        Commands::Mux { mode } => cmd_mux(mode.as_deref()),
+        Commands::Mux { mode } => cmd_mux(&ctx, mode.as_deref()),
         Commands::Refresh { hz } => cmd_refresh(hz),
-        Commands::Switch { name, state } => cmd_switch(name.as_deref(), state.as_deref()),
-        Commands::Sysinfo => cmd_sysinfo(),
+        Commands::Switch { name, state } => cmd_switch(&ctx, name.as_deref(), state.as_deref()),
+        Commands::Sysinfo => cmd_sysinfo(&ctx),
         Commands::Color { action, value } => cmd_color(action.as_deref(), value.as_deref()),
     };
 

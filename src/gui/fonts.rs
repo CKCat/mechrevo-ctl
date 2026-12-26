@@ -302,19 +302,20 @@ mod tests {
 
     #[test]
     fn test_windows_font_candidates_and_live_load() {
+        let win_base = Path::new(r"D:\Win").join("Fonts");
         let candidates = windows_font_candidates(Some(r"D:\Win"));
         assert_eq!(
             candidates,
             vec![
-                std::path::PathBuf::from(r"D:\Win\Fonts\msyh.ttc"),
-                std::path::PathBuf::from(r"D:\Win\Fonts\msyhbd.ttc"),
-                std::path::PathBuf::from(r"D:\Win\Fonts\simhei.ttf"),
+                win_base.join("msyh.ttc"),
+                win_base.join("msyhbd.ttc"),
+                win_base.join("simhei.ttf"),
             ]
         );
         let default_candidates = windows_font_candidates(None);
         assert_eq!(
             default_candidates[0],
-            std::path::PathBuf::from(r"C:\Windows\Fonts\msyh.ttc")
+            Path::new(r"C:\Windows").join("Fonts").join("msyh.ttc")
         );
 
         #[cfg(windows)]

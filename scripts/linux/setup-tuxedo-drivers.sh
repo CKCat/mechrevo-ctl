@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # MECHREVO GM6 (极光X) DKMS 驱动安装脚本 (tuxedo-drivers)
-# 作用: 为 Linux Mint 22 (Ubuntu 24.04 noble) 安装同方/Uniwill 模具专用 DKMS 驱动，
-#       激活电池养护上限 (battery 80)、键盘背光调节 (keyboard) 与极限强冷 (fan-boost)
+# 作用: 为 Linux Mint 22/27 (Ubuntu 24.04 noble / 26.04 resolute) 安装同方/Uniwill
+#       模具专用 DKMS 驱动，激活电池养护上限 (battery 80)、键盘背光 (keyboard)、
+#       极限强冷 (fan-boost) 以及 ac_auto_boot / usb_powershare EC 开关
 # ==============================================================================
 
 set -e
@@ -26,24 +27,35 @@ echo "    正在为机械革命 极光X 配置 Uniwill / Tuxedo DKMS 原厂生�
 echo "=================================================================="
 
 # 1. 导入 TUXEDO 官方 GPG 证书并解密为二进制密钥环 (规避 ASCII armored NO_PUBKEY 错误)
-echo "[*] 1/5 正在导入 TUXEDO 官方 APT 签名密钥..."
+echo "[*] 1/6 正在导入 TUXEDO 官方 APT 签名密钥..."
 mkdir -p /etc/apt/keyrings
 rm -f /etc/apt/trusted.gpg.d/tuxedo-computers.gpg
 wget -qO- https://deb.tuxedocomputers.com/0x54840598.pub.asc | gpg --dearmor > /etc/apt/keyrings/tuxedo-computers.gpg
 chmod 644 /etc/apt/keyrings/tuxedo-computers.gpg
 
-# 2. 写入软件源配置 (绑定 signed-by 密钥环，适配 Linux Mint 22 / Ubuntu 24.04 noble)
-echo "[*] 2/5 正在配置 APT 软件源 (/etc/apt/sources.list.d/tuxedo-computers.list)..."
-echo "deb [signed-by=/etc/apt/keyrings/tuxedo-computers.gpg] https://deb.tuxedocomputers.com/ubuntu noble main" > /etc/apt/sources.list.d/tuxedo-computers.list
+# 2. 自动探测 Ubuntu 基础代号 (Linux Mint 27 -> resolute, Mint 22 -> noble) 并写入 APT 源
+UBUNTU_SUITE="noble"
+if [ -f /etc/os-release ]; then
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  if [ -n "${UBUNTU_CODENAME:-}" ]; then
+    UBUNTU_SUITE="$UBUNTU_CODENAME"
+  elif [ -n "${VERSION_CODENAME:-}" ]; then
+    UBUNTU_SUITE="$VERSION_CODENAME"
+  fi
+fi
+echo "[*] 2/6 正在配置 APT 软件源 (suite: $UBUNTU_SUITE -> /etc/apt/sources.list.d/tuxedo-computers.list)..."
+echo "deb [signed-by=/etc/apt/keyrings/tuxedo-computers.gpg] https://deb.tuxedocomputers.com/ubuntu $UBUNTU_SUITE main" > /etc/apt/sources.list.d/tuxedo-computers.list
 
-# 3. 更新包缓存并安装 tuxedo-drivers
-echo "[*] 3/5 正在更新软件源并安装 tuxedo-drivers DKMS 模块..."
+# 3. 解除旧版本锁定、更新包缓存并安装 tuxedo-drivers
+echo "[*] 3/6 正在更新软件源并安装 tuxedo-drivers DKMS 模块..."
+apt-mark unhold tuxedo-drivers 2>/dev/null || true
 apt-get update
 apt-get install -y tuxedo-drivers
 
-# 3.5 解除 TUXEDO 驱动对非 TUXEDO 品牌 DMI (MECHREVO 极光X) 的白名单拦截并补齐 fan_boost 硬件接口
-echo "[*] 正在解除 TUXEDO DKMS 驱动白名单拦截并激活 fan_boost 硬件节点..."
-SRC_DIR=$(ls -d /usr/src/tuxedo-drivers-* 2>/dev/null | sort -V | tail -n 1)
+# 3.5 解除 TUXEDO 驱动对非 TUXEDO 品牌 DMI (MECHREVO 极光X) 的白名单拦截并补齐 fan_boost / GM6IQ0C 开关接口
+echo "[*] 正在解除 TUXEDO DKMS 驱动白名单拦截并激活 fan_boost 与 GM6IQ0C EC 开关..."
+SRC_DIR=$(for d in /usr/src/tuxedo-drivers-*; do [ -f "$d/dkms.conf" ] && echo "$d"; done | sort -V | tail -n 1)
 if [ -n "$SRC_DIR" ] && [ -d "$SRC_DIR" ]; then
   TUXEDO_VER=$(basename "$SRC_DIR" | sed 's/tuxedo-drivers-//')
   COMPAT_FILE="$SRC_DIR/tuxedo_compatibility_check/tuxedo_compatibility_check.c"
@@ -121,6 +133,12 @@ static DEVICE_ATTR_RW(fan_boost);
 c = c.replace('static int uniwill_keyboard_probe(struct platform_device *dev)', fan_boost_code + '\\nstatic int uniwill_keyboard_probe(struct platform_device *dev)')
 c = c.replace('uw_battery_init();', 'uw_battery_init();\\n\\tif (device_create_file(&dev->dev, &dev_attr_fan_boost))\\n\\t\\tpr_warn(\"Failed to create fan_boost sysfs file\\\\n\");')
 c = c.replace('uw_battery_uninit();', 'device_remove_file(&dev->dev, &dev_attr_fan_boost);\\n\\tuw_battery_uninit();')
+# 为 GM6IQ0C 解锁 ac_auto_boot 与 usb_powershare sysfs 开关节点
+if 'dmi_match(DMI_BOARD_NAME, \"GM6IQ0C\")' not in c:
+    c = c.replace(
+        'dmi_match(DMI_BOARD_NAME, \"GM6IXxB_MB1\") ||',
+        'dmi_match(DMI_BOARD_NAME, \"GM6IQ0C\") ||\\n\\t\\t  dmi_match(DMI_BOARD_NAME, \"GM6IXxB_MB1\") ||'
+    )
 open(p, 'w').write(c)
 " "$UWK_FILE"
   fi
@@ -162,7 +180,7 @@ EOF
 fi
 
 # 4. 加载驱动模块并配置开机自启
-echo "[*] 4/5 正在装载驱动内核模块..."
+echo "[*] 4/6 正在装载驱动内核模块..."
 # 依次卸载所有依赖模块以解除 tuxedo_keyboard 占用锁定
 for mod in \
   tuxedo_nb02_nvidia_power_ctrl \

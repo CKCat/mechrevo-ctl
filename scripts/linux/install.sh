@@ -11,6 +11,13 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+FORCE_REBUILD=0
+for arg in "$@"; do
+  case "$arg" in
+    --rebuild) FORCE_REBUILD=1 ;;
+  esac
+done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # 同时支持仓库目录 (scripts/linux/install.sh) 与离线安装包根目录 (./install.sh)
@@ -39,13 +46,31 @@ elif [ -d "$HOME/.cargo/bin" ]; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-# 若已存在预编译完成的原生 Release 二进制文件，直接进行部署安装
-if [ -f "$BIN_SRC_DIR/mechrevo-ctl" ] && [ -f "$BIN_SRC_DIR/mechrevo-ctld" ] && [ -f "$BIN_SRC_DIR/mechrevo-gui" ]; then
+# 若在仓库源码目录运行且存在比 Release 二进制更新的源码/清单，自动触发重新构建避免安装旧版本
+NEED_BUILD=0
+if [ "$FORCE_REBUILD" -eq 1 ]; then
+  NEED_BUILD=1
+elif [ ! -f "$BIN_SRC_DIR/mechrevo-ctl" ] || [ ! -f "$BIN_SRC_DIR/mechrevo-ctld" ] || [ ! -f "$BIN_SRC_DIR/mechrevo-gui" ]; then
+  NEED_BUILD=1
+elif [ -f "$ASSET_ROOT/Cargo.toml" ] && [ "$BIN_SRC_DIR" = "$ASSET_ROOT/target/release" ]; then
+  OLDEST_BIN=""
+  for b in mechrevo-ctl mechrevo-ctld mechrevo-gui; do
+    if [ -z "$OLDEST_BIN" ] || [ "$BIN_SRC_DIR/$b" -ot "$OLDEST_BIN" ]; then
+      OLDEST_BIN="$BIN_SRC_DIR/$b"
+    fi
+  done
+  if [ -n "$(find "$ASSET_ROOT/src" "$ASSET_ROOT/gui" "$ASSET_ROOT/Cargo.toml" "$ASSET_ROOT/Cargo.lock" -type f -newer "$OLDEST_BIN" 2>/dev/null | head -n 1)" ]; then
+    echo "[*] 检测到源码已更新且晚于当前 target/release 产物，将重新构建最新 Release 二进制..."
+    NEED_BUILD=1
+  fi
+fi
+
+if [ "$NEED_BUILD" -eq 0 ]; then
   echo "[+] 检测到已就绪的原生 Release 二进制文件，直接使用当前构建产物 ($BIN_SRC_DIR)。"
 else
   CARGO_BIN="$(command -v cargo || true)"
   if [ -z "$CARGO_BIN" ] || [ ! -x "$CARGO_BIN" ]; then
-    echo "[!] 错误: 未检测到 Rust 工具链 (cargo)，且 $BIN_SRC_DIR 目录下无构建产物。"
+    echo "[!] 错误: 未检测到 Rust 工具链 (cargo)，且 $BIN_SRC_DIR 目录下无最新构建产物。"
     echo "    请先安装 Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
     exit 1
   fi
@@ -77,6 +102,22 @@ install -m 755 "$BIN_SRC_DIR/mechrevo-gui" "$BIN_DIR/mechrevo-gui"
 if [ -f "$SCRIPT_DIR/uninstall.sh" ]; then
   mkdir -p /usr/local/share/mechrevo-ctl
   install -m 755 "$SCRIPT_DIR/uninstall.sh" /usr/local/share/mechrevo-ctl/uninstall.sh
+fi
+
+# 部署出厂 ICC 校色文件 (供 colormgr 与 GUI 屏幕色彩页直接选择)
+ICC_SRC_DIR=""
+if [ -d "$ASSET_ROOT/icc" ]; then
+  ICC_SRC_DIR="$ASSET_ROOT/icc"
+elif [ -d "$ASSET_ROOT/drivers/windows/ICCProfile" ]; then
+  ICC_SRC_DIR="$ASSET_ROOT/drivers/windows/ICCProfile"
+fi
+if [ -n "$ICC_SRC_DIR" ]; then
+  mkdir -p /usr/local/share/mechrevo-ctl/icc
+  for icc_file in "$ICC_SRC_DIR"/*.icm "$ICC_SRC_DIR"/*.icc; do
+    if [ -f "$icc_file" ]; then
+      install -m 644 "$icc_file" "/usr/local/share/mechrevo-ctl/icc/$(basename "$icc_file")"
+    fi
+  done
 fi
 
 # 清理可能残留于普通用户 ~/.local/bin 中的同名影子二进制，防止 PATH 环境变量覆盖系统最新版本
@@ -201,19 +242,19 @@ EOF
   fi
 fi
 
-# 3.4. 配置 Intel 14代 HX P-Unit 双域 RAPL 模块自启 (开机自动加载 intel_rapl_msr 与 intel_rapl_mmio)
+# 3.4. 配置 Intel 14代 HX RAPL 模块自启 (Linux 7.0+ 已内建/合并 intel_rapl_mmio，无需单独加载)
 if [ -d "/etc/modules-load.d" ]; then
   MODULES_CONF="/etc/modules-load.d/mechrevo.conf"
   if [ ! -f "$MODULES_CONF" ]; then
     cat << 'EOF' > "$MODULES_CONF"
-# MECHREVO RAPL dual-domain powercap modules for Intel HX P-Unit
+# MECHREVO Power & Thermal Control Modules
+msr
 intel_rapl_msr
-intel_rapl_mmio
 EOF
-    echo "[+] 已配置 Intel RAPL 双域 (MSR + MMIO) 开机自启模块: $MODULES_CONF"
+    echo "[+] 已配置 Intel RAPL 开机自启模块: $MODULES_CONF"
   fi
+  modprobe msr 2>/dev/null || true
   modprobe intel_rapl_msr 2>/dev/null || true
-  modprobe intel_rapl_mmio 2>/dev/null || true
 fi
 
 # 3.5. 平台设备驱动生态自检与 DMI 白名单破除 (Mainline uniwill-laptop & Tuxedo DKMS)

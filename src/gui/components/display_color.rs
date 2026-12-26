@@ -462,8 +462,13 @@ fn render_icc_card(
         |ui| {
             let p = theme::of(ui);
             if icc_profiles.is_empty() {
+                let empty_hint = if cfg!(windows) {
+                    "未在软件安装目录 (icc) 或 Windows 颜色库中发现非空 .icm / .icc 文件。"
+                } else {
+                    "未在 /usr/local/share/mechrevo-ctl/icc 或 ~/.local/share/icc 中发现非空 .icm / .icc 文件。"
+                };
                 ui.label(
-                    RichText::new("未在软件安装目录 (icc) 或 Windows 颜色库中发现非空 .icm / .icc 文件。")
+                    RichText::new(empty_hint)
                         .color(p.text_muted)
                         .size(11.5),
                 );

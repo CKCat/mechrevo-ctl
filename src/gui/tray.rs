@@ -966,34 +966,55 @@ impl ksni::Tray for MechrevoTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.tray_tx.send(TrayCommand::ToggleWindow);
-        self.ctx.request_repaint();
+        use std::sync::atomic::Ordering;
+        let currently_visible = self.is_window_visible.load(Ordering::Relaxed);
+        if currently_visible {
+            self.is_window_visible.store(false, Ordering::Relaxed);
+            let _ = self.tray_tx.send(TrayCommand::HideWindow);
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.ctx.request_repaint();
+        } else {
+            self.is_window_visible.store(true, Ordering::Relaxed);
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            let _ = self.tray_tx.send(TrayCommand::ShowWindow);
+            self.ctx.request_repaint();
+        }
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
+        use std::sync::atomic::Ordering;
 
         let tx = self.tray_tx.clone();
+        let action_tx = self.action_tx.clone();
         let ctx = self.ctx.clone();
+        let is_visible = self.is_window_visible.clone();
+        let force_quit = self.force_quit.clone();
 
-        let tx_prof = tx.clone();
+        let action_tx_prof = action_tx.clone();
         let ctx_prof = ctx.clone();
+        let visible_prof = is_visible.clone();
         let current_prof = self.active_profile.clone();
 
-        let tx_bat = tx.clone();
+        let action_tx_bat = action_tx.clone();
         let ctx_bat = ctx.clone();
+        let visible_bat = is_visible.clone();
         let current_th = self.battery_th.unwrap_or(80);
 
-        let make_cb = |cmd: TrayCommand| -> Box<dyn Fn(&mut Self) + Send> {
-            let tx = tx.clone();
-            let ctx = ctx.clone();
-            Box::new(move |_: &mut Self| {
-                let _ = tx.send(cmd.clone());
-                ctx.request_repaint();
-            })
-        };
-
         let current_boost = self.fan_boost;
+        let action_tx_boost = action_tx.clone();
+        let ctx_boost = ctx.clone();
+        let visible_boost = is_visible.clone();
+
+        let tx_show = tx.clone();
+        let ctx_show = ctx.clone();
+        let visible_show = is_visible.clone();
+
+        let tx_quit = tx;
+        let ctx_quit = ctx;
 
         let selected_prof = match current_prof.as_str() {
             "turbo" => 0,
@@ -1012,15 +1033,17 @@ impl ksni::Tray for MechrevoTray {
             RadioGroup {
                 selected: selected_prof,
                 select: Box::new(move |tray: &mut Self, index: usize| {
-                    let (prof, cmd) = match index {
-                        0 => ("turbo", TrayCommand::SetProfile("turbo".to_string())),
-                        1 => ("balanced", TrayCommand::SetProfile("balanced".to_string())),
-                        2 => ("office", TrayCommand::SetProfile("office".to_string())),
-                        _ => ("balanced", TrayCommand::SetProfile("balanced".to_string())),
+                    let prof = match index {
+                        0 => "turbo",
+                        1 => "balanced",
+                        2 => "office",
+                        _ => "balanced",
                     };
                     tray.active_profile = prof.to_string();
-                    let _ = tx_prof.send(cmd);
-                    ctx_prof.request_repaint();
+                    let _ = action_tx_prof.send(IpcAction::SetProfile(prof.to_string()));
+                    if should_request_tray_repaint(visible_prof.load(Ordering::Relaxed)) {
+                        ctx_prof.request_repaint();
+                    }
                 }),
                 options: vec![
                     RadioItem {
@@ -1044,7 +1067,14 @@ impl ksni::Tray for MechrevoTray {
                 enabled: true,
                 visible: true,
                 checked: current_boost,
-                activate: make_cb(TrayCommand::SetFanBoost(!current_boost)),
+                activate: Box::new(move |tray: &mut Self| {
+                    let next = !current_boost;
+                    tray.fan_boost = next;
+                    let _ = action_tx_boost.send(IpcAction::SetFanBoost(next));
+                    if should_request_tray_repaint(visible_boost.load(Ordering::Relaxed)) {
+                        ctx_boost.request_repaint();
+                    }
+                }),
                 ..Default::default()
             }
             .into(),
@@ -1064,8 +1094,10 @@ impl ksni::Tray for MechrevoTray {
                                 _ => 80,
                             };
                             tray.battery_th = Some(th);
-                            let _ = tx_bat.send(TrayCommand::SetBattery(th));
-                            ctx_bat.request_repaint();
+                            let _ = action_tx_bat.send(IpcAction::SetBattery(th));
+                            if should_request_tray_repaint(visible_bat.load(Ordering::Relaxed)) {
+                                ctx_bat.request_repaint();
+                            }
                         }),
                         options: vec![
                             RadioItem {
@@ -1092,7 +1124,13 @@ impl ksni::Tray for MechrevoTray {
                 label: "打开控制中心主界面".to_string(),
                 enabled: true,
                 visible: true,
-                activate: make_cb(TrayCommand::ShowWindow),
+                activate: Box::new(move |_: &mut Self| {
+                    visible_show.store(true, Ordering::Relaxed);
+                    ctx_show.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx_show.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    let _ = tx_show.send(TrayCommand::ShowWindow);
+                    ctx_show.request_repaint();
+                }),
                 ..Default::default()
             }
             .into(),
@@ -1100,7 +1138,13 @@ impl ksni::Tray for MechrevoTray {
                 label: "彻底退出".to_string(),
                 enabled: true,
                 visible: true,
-                activate: make_cb(TrayCommand::Quit),
+                activate: Box::new(move |_: &mut Self| {
+                    force_quit.store(true, Ordering::Relaxed);
+                    let _ = tx_quit.send(TrayCommand::Quit);
+                    ctx_quit.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx_quit.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx_quit.request_repaint();
+                }),
                 ..Default::default()
             }
             .into(),

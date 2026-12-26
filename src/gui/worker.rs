@@ -265,11 +265,19 @@ fn fetch_detailed_sysinfo() -> Result<SystemHardwareInfo, String> {
             }
         }
     }
-    let mut info = sysinfo::collect_system_hardware_info().map_err(|e| e.to_string())?;
-    if info.gpus.is_empty() {
-        merge_display_adapters(&mut info, sysinfo::collect_display_adapters());
+    #[cfg(target_os = "linux")]
+    {
+        crate::backend::linux::collect_linux_system_hardware_info(&crate::hal::SysfsContext::new())
+            .map_err(|e| e.to_string())
     }
-    Ok(info)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut info = sysinfo::collect_system_hardware_info().map_err(|e| e.to_string())?;
+        if info.gpus.is_empty() {
+            merge_display_adapters(&mut info, sysinfo::collect_display_adapters());
+        }
+        Ok(info)
+    }
 }
 
 fn collect_color_state() -> IpcResult {

@@ -852,43 +852,332 @@ mod win_color {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_color {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use crate::error::{MechrevoError, Result};
+
+    use super::{
+        DisplayColorSettings, IccProfileEntry, discover_icc_profiles_in_dirs, kelvin_to_rgb_gains,
+    };
+
+    pub(crate) fn linux_icc_search_dirs() -> Vec<PathBuf> {
+        let mut dirs = vec![PathBuf::from("/usr/local/share/mechrevo-ctl/icc")];
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                dirs.push(parent.join("icc"));
+            }
+        }
+        dirs.push(PathBuf::from("./drivers/windows/ICCProfile"));
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                dirs.push(PathBuf::from(home).join(".local/share/icc"));
+            }
+        }
+        dirs.push(PathBuf::from("/usr/share/color/icc"));
+        dirs
+    }
+
+    pub(crate) fn parse_colormgr_primary_display(stdout: &str) -> Option<(String, Option<String>)> {
+        let mut fallback: Option<(String, Option<String>)> = None;
+        let mut dev_id: Option<String> = None;
+        let mut active_icc: Option<String> = None;
+        let mut is_primary = false;
+
+        let flush = |dev_id: &mut Option<String>,
+                     active_icc: &mut Option<String>,
+                     is_primary: bool,
+                     fallback: &mut Option<(String, Option<String>)>|
+         -> Option<(String, Option<String>)> {
+            let id = dev_id.take()?;
+            let icc = active_icc.take();
+            let entry = (id, icc);
+            if is_primary {
+                return Some(entry);
+            }
+            if fallback.is_none() {
+                *fallback = Some(entry);
+            }
+            None
+        };
+
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                if let Some(found) = flush(&mut dev_id, &mut active_icc, is_primary, &mut fallback)
+                {
+                    return Some(found);
+                }
+                is_primary = false;
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Device ID:") {
+                dev_id = Some(rest.trim().to_string());
+            } else if trimmed == "Metadata:      OutputPriority=primary"
+                || (trimmed.starts_with("Metadata:") && trimmed.contains("OutputPriority=primary"))
+            {
+                is_primary = true;
+            } else if active_icc.is_none()
+                && (trimmed.ends_with(".icc") || trimmed.ends_with(".icm")
+                    || trimmed.ends_with(".ICC") || trimmed.ends_with(".ICM"))
+            {
+                let fname = Path::new(trimmed)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| trimmed.to_string());
+                active_icc = Some(fname);
+            }
+        }
+
+        flush(&mut dev_id, &mut active_icc, is_primary, &mut fallback).or(fallback)
+    }
+
+    fn find_colormgr_profile_id_by_filename(path: &Path) -> Option<String> {
+        let out = Command::new("colormgr")
+            .args(["find-profile-by-filename", &path.to_string_lossy()])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(rest) = line.trim().strip_prefix("Profile ID:") {
+                    return Some(rest.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn find_colormgr_profile_id_by_name(name: &str) -> Option<String> {
+        let out = Command::new("colormgr")
+            .arg("get-profiles")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let target_lower = name.to_ascii_lowercase();
+        let mut cur_id: Option<String> = None;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                cur_id = None;
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Profile ID:") {
+                cur_id = Some(rest.trim().to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("Filename:") {
+                let fname = Path::new(rest.trim())
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if fname == target_lower {
+                    return cur_id;
+                }
+            }
+        }
+        None
+    }
+
+    pub fn discover_icc_profiles() -> Vec<IccProfileEntry> {
+        discover_icc_profiles_in_dirs(&linux_icc_search_dirs())
+    }
+
+    pub fn get_active_monitor_icc_profile() -> Option<String> {
+        let out = Command::new("colormgr")
+            .args(["get-devices-by-kind", "display"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_colormgr_primary_display(&String::from_utf8_lossy(&out.stdout))
+            .and_then(|(_, icc)| icc)
+    }
+
+    pub fn apply_display_color(settings: &DisplayColorSettings) -> Result<()> {
+        let (output_name, _) = super::super::display::query_primary_output_and_refresh()?;
+        let (gamma_arg, bright_arg) = if !settings.enabled {
+            ("1.000:1.000:1.000".to_string(), "1.000".to_string())
+        } else {
+            let (kr, kg, kb) = kelvin_to_rgb_gains(settings.color_temp_k);
+            let base_g = settings.gamma.clamp(0.50, 2.50);
+            let r = (base_g * kr * (settings.red_percent as f32 / 100.0)).clamp(0.20, 3.00);
+            let g = (base_g * kg * (settings.green_percent as f32 / 100.0)).clamp(0.20, 3.00);
+            let b = (base_g * kb * (settings.blue_percent as f32 / 100.0)).clamp(0.20, 3.00);
+            let br = (1.0 + (settings.brightness as f32) * 0.01).clamp(0.30, 1.50);
+            (format!("{r:.3}:{g:.3}:{b:.3}"), format!("{br:.3}"))
+        };
+
+        let out = Command::new("xrandr")
+            .args([
+                "--output",
+                &output_name,
+                "--gamma",
+                &gamma_arg,
+                "--brightness",
+                &bright_arg,
+            ])
+            .output()
+            .map_err(|e| {
+                MechrevoError::HardwareInterface(format!("Failed to execute xrandr: {e}"))
+            })?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(MechrevoError::HardwareInterface(format!(
+                "xrandr color update failed: {}",
+                err.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn shutdown_display_color_effects() {}
+
+    pub fn apply_icc_profile(path: &Path) -> Result<String> {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                MechrevoError::InvalidParameter("Invalid ICC profile path".to_string())
+            })?;
+        let dev_out = Command::new("colormgr")
+            .args(["get-devices-by-kind", "display"])
+            .output()
+            .map_err(|e| {
+                MechrevoError::HardwareInterface(format!("Failed to execute colormgr: {e}"))
+            })?;
+        if !dev_out.status.success() {
+            return Err(MechrevoError::HardwareInterface(
+                "colormgr get-devices-by-kind display failed".to_string(),
+            ));
+        }
+        let (dev_id, _) =
+            parse_colormgr_primary_display(&String::from_utf8_lossy(&dev_out.stdout)).ok_or_else(
+                || {
+                    MechrevoError::HardwareInterface(
+                        "No display device found in colormgr".to_string(),
+                    )
+                },
+            )?;
+
+        // `import-profile` may return non-zero if the profile was already imported; proceed to lookup.
+        let _ = Command::new("colormgr")
+            .args(["import-profile", &path.to_string_lossy()])
+            .output();
+
+        let prof_id = find_colormgr_profile_id_by_filename(path)
+            .or_else(|| find_colormgr_profile_id_by_name(&file_name))
+            .ok_or_else(|| {
+                MechrevoError::HardwareInterface(format!(
+                    "Failed to locate colormgr Profile ID for '{file_name}' after import"
+                ))
+            })?;
+
+        let _ = Command::new("colormgr")
+            .args(["device-add-profile", &dev_id, &prof_id])
+            .output();
+        let make_default = Command::new("colormgr")
+            .args(["device-make-profile-default", &dev_id, &prof_id])
+            .output()
+            .map_err(|e| {
+                MechrevoError::HardwareInterface(format!(
+                    "Failed to execute colormgr device-make-profile-default: {e}"
+                ))
+            })?;
+        if !make_default.status.success() {
+            let err = String::from_utf8_lossy(&make_default.stderr);
+            return Err(MechrevoError::HardwareInterface(format!(
+                "colormgr device-make-profile-default failed: {}",
+                err.trim()
+            )));
+        }
+        Ok(file_name)
+    }
+
+    pub fn clear_icc_profile(profile_name: &str) -> Result<()> {
+        let dev_out = Command::new("colormgr")
+            .args(["get-devices-by-kind", "display"])
+            .output()
+            .map_err(|e| {
+                MechrevoError::HardwareInterface(format!("Failed to execute colormgr: {e}"))
+            })?;
+        let (dev_id, _) =
+            parse_colormgr_primary_display(&String::from_utf8_lossy(&dev_out.stdout)).ok_or_else(
+                || {
+                    MechrevoError::HardwareInterface(
+                        "No display device found in colormgr".to_string(),
+                    )
+                },
+            )?;
+        let prof_id = find_colormgr_profile_id_by_name(profile_name).ok_or_else(|| {
+            MechrevoError::InvalidParameter(format!(
+                "Profile '{profile_name}' not found in colormgr"
+            ))
+        })?;
+        let rem = Command::new("colormgr")
+            .args(["device-remove-profile", &dev_id, &prof_id])
+            .output()
+            .map_err(|e| {
+                MechrevoError::HardwareInterface(format!(
+                    "Failed to execute colormgr device-remove-profile: {e}"
+                ))
+            })?;
+        if !rem.status.success() {
+            let err = String::from_utf8_lossy(&rem.stderr);
+            return Err(MechrevoError::HardwareInterface(format!(
+                "colormgr device-remove-profile failed: {}",
+                err.trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 pub use win_color::{
     apply_display_color, apply_icc_profile, clear_icc_profile, discover_icc_profiles,
     get_active_monitor_icc_profile, shutdown_display_color_effects,
 };
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub use linux_color::{
+    apply_display_color, apply_icc_profile, clear_icc_profile, discover_icc_profiles,
+    get_active_monitor_icc_profile, shutdown_display_color_effects,
+};
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn apply_display_color(_settings: &DisplayColorSettings) -> Result<()> {
     Err(MechrevoError::HardwareInterface(
-        "Windows display color calibration is only supported on Windows".to_string(),
+        "Display color calibration is not supported on this platform".to_string(),
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn shutdown_display_color_effects() {}
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn discover_icc_profiles() -> Vec<IccProfileEntry> {
     Vec::new()
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn get_active_monitor_icc_profile() -> Option<String> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn apply_icc_profile(_path: &Path) -> Result<String> {
     Err(MechrevoError::HardwareInterface(
-        "WCS ICC profile management is only supported on Windows".to_string(),
+        "ICC profile management is not supported on this platform".to_string(),
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn clear_icc_profile(_profile_name: &str) -> Result<()> {
     Err(MechrevoError::HardwareInterface(
-        "WCS ICC profile management is only supported on Windows".to_string(),
+        "ICC profile management is not supported on this platform".to_string(),
     ))
 }
 
@@ -1021,7 +1310,7 @@ mod tests {
         let dirs = windows_icc_search_dirs(Some(install_dir), program_data, sys_root);
         assert_eq!(
             dirs.first().map(PathBuf::as_path),
-            Some(Path::new(r"C:\Program Files\MechrevoCtl\icc")),
+            Some(install_dir.join("icc").as_path()),
             "Install-dir icc folder must take highest priority: {dirs:?}"
         );
 
@@ -1111,6 +1400,34 @@ mod tests {
                 None
             ),
             None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_parse_colormgr_primary_display_and_dirs() {
+        let sample = "\
+Object Path:   /org/freedesktop/ColorManager/devices/xrandr_Tianma_Microelectronics_Ltd__ckcat_1000
+Type:          display
+Device ID:     xrandr-Tianma Microelectronics Ltd.
+Profile 1:     icc-4ad8dfeb4150a33f8c9d6aab26ceeae2
+               /home/ckcat/.local/share/icc/edid-8406c4b546e50b145f5003a368b73f39.icc
+Metadata:      OutputEdidMd5=8406c4b546e50b145f5003a368b73f39
+Metadata:      OutputPriority=primary
+Metadata:      XRANDR_name=eDP-1
+";
+        let (dev_id, icc) =
+            linux_color::parse_colormgr_primary_display(sample).expect("must parse display");
+        assert_eq!(dev_id, "xrandr-Tianma Microelectronics Ltd.");
+        assert_eq!(
+            icc.as_deref(),
+            Some("edid-8406c4b546e50b145f5003a368b73f39.icc")
+        );
+
+        let dirs = linux_color::linux_icc_search_dirs();
+        assert_eq!(
+            dirs.first(),
+            Some(&PathBuf::from("/usr/local/share/mechrevo-ctl/icc"))
         );
     }
 }

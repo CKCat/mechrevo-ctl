@@ -110,7 +110,7 @@ ls /sys/bus/platform/devices/ | grep -i INOU
 - **主线驱动对比**：Linux 6.19+ 主线内置 `uniwill-laptop`，但在未入白名单机型上受安全策略（CVE-2026-64143）限制锁死电池阈值写权限。
 
 ```bash
-# Ubuntu 24.04 LTS / Linux Mint 22+（自动导入公钥、解除 DMI 白名单并注入 fan_boost 节点）
+# Ubuntu 24.04/26.04 LTS / Linux Mint 22/27+（自动探测 noble/resolute 源、解除 DMI 白名单并注入 fan_boost 与 GM6IQ0C EC 开关）
 sudo ./scripts/linux/setup-tuxedo-drivers.sh
 
 # Arch Linux (AUR)
@@ -122,10 +122,18 @@ sudo dnf install -y tuxedo-drivers
 ```
 
 > 专属驱动配置脚本 [scripts/linux/setup-tuxedo-drivers.sh](../../scripts/linux/setup-tuxedo-drivers.sh) 自动完成：
-> 1. 导入 TUXEDO 官方 APT 签名公钥并转换为二进制密钥环；
+> 1. 导入 TUXEDO 官方 APT 签名公钥并自动识别发行版代号（如 Linux Mint 27 -> `resolute`）；
 > 2. 解除源码中的 `tuxedo_is_compatible()` DMI 品牌白名单拦截；
-> 3. 向 `uniwill_keyboard.h` 注入 `fan_boost` 硬件节点（EC RAM `0x0751`）；
-> 4. 为当前系统所有内核构建 DKMS 模块并写入 `/etc/kernel/postinst.d/zz-mechrevo-dkms` 自动同步钩子。
+> 3. 向 `uniwill_keyboard.h` 注入 `fan_boost` 硬件节点（EC RAM `0x0751`），并为 `GM6IQ0C` 解锁 `ac_auto_boot` 与 `usb_powershare`；
+> 4. 为当前系统所有内核构建 DKMS 模块，锁定软件包（`apt-mark hold tuxedo-drivers`）并写入 `/etc/kernel/postinst.d/zz-mechrevo-dkms` 自动同步钩子。
+
+### 1.1 跨平台功能 Linux 原生适配（Mint 27 / Kernel 7.0+）
+
+- **UEFI 双显三模 (`mux`)**：通过 `/sys/firmware/efi/efivars/UniWillVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593` 安全读写（自动保留 4 字节属性头、解除/恢复 `FS_IMMUTABLE_FL` 并执行首次出厂备份）。
+- **屏幕刷新率与色彩 (`refresh` / `color`)**：X11 下基于 `xrandr` 枚举/切换主屏刷新率与调节色温/伽马/亮度；基于 `colormgr` 发现、挂载与清除 `.icm`/`.icc` 校色文件（安装脚本自动部署出厂校色文件至 `/usr/local/share/mechrevo-ctl/icc/`）。
+- **设备与快捷开关 (`switch`)**：基于 `/sys/class/rfkill` 控制 WiFi/蓝牙，基于 `xset`/`numlockx` 查询/切换 NumLock，并在加载 `tuxedo_keyboard` 后联动 `fn_lock`、`ac_auto_boot` 与 `usb_powershare`。
+- **硬件信息与 NVMe SMART (`sysinfo`)**：按需采集 `/proc/cpuinfo`、`/proc/meminfo`、`lspci -mm`、`nvidia-smi` 频率（遵循 D3cold 零惊醒保护）以及 `/dev/nvme*` Admin Log Page 0x02 SMART 计数。
+- **桌面体验**：支持 Cinnamon/XApp portal 深色主题探测（`org.x.apps.portal`）、`ksni` 托盘隐藏时直连异步工作线程以及 Unix 域套接字单实例唤醒。
 
 ### 2. 推荐内核启动引导参数 (GRUB)
 

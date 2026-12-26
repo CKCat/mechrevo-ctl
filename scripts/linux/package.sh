@@ -83,6 +83,15 @@ fi
 install -m 644 "$REPO_ROOT/systemd/mechrevo-ctl.service" "$STAGE_DIR/systemd/mechrevo-ctl.service"
 install -m 755 "$REPO_ROOT/systemd/mechrevo-ctl-resume.sh" "$STAGE_DIR/systemd/mechrevo-ctl-resume.sh"
 
+if [ -d "$REPO_ROOT/drivers/windows/ICCProfile" ]; then
+  mkdir -p "$STAGE_DIR/icc"
+  for icc_file in "$REPO_ROOT/drivers/windows/ICCProfile"/*.icm "$REPO_ROOT/drivers/windows/ICCProfile"/*.icc; do
+    if [ -f "$icc_file" ]; then
+      install -m 644 "$icc_file" "$STAGE_DIR/icc/$(basename "$icc_file")"
+    fi
+  done
+fi
+
 cat << 'EOF' > "$STAGE_DIR/README.txt"
 MECHREVO Control Center (Rust Native) Linux Offline Package
 ===========================================================

@@ -144,12 +144,13 @@ impl NvidiaSmiDriver {
             if marker_present {
                 return true;
             }
-            if self.ctx.root_path().is_none() {
-                if let Ok(guard) = self.db_cache.lock() {
-                    if let Some((cached, at)) = *guard {
-                        if at.elapsed() < DYNAMIC_BOOST_CACHE_TTL {
-                            return cached;
-                        }
+            if self.ctx.root_path().is_some() {
+                return false;
+            }
+            if let Ok(guard) = self.db_cache.lock() {
+                if let Some((cached, at)) = *guard {
+                    if at.elapsed() < DYNAMIC_BOOST_CACHE_TTL {
+                        return cached;
                     }
                 }
             }
@@ -158,10 +159,8 @@ impl NvidiaSmiDriver {
                 .output()
                 .map(|out| out.status.success())
                 .unwrap_or(false);
-            if self.ctx.root_path().is_none() {
-                if let Ok(mut guard) = self.db_cache.lock() {
-                    *guard = Some((active, Instant::now()));
-                }
+            if let Ok(mut guard) = self.db_cache.lock() {
+                *guard = Some((active, Instant::now()));
             }
             active
         }

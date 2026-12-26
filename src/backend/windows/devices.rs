@@ -503,18 +503,71 @@ mod win_dev {
     }
 }
 
+/// Parses `xset q` stdout to determine the X11 keyboard Num Lock indicator state.
+pub(crate) fn parse_xset_num_lock(stdout: &str) -> Option<bool> {
+    for line in stdout.lines() {
+        if let Some(pos) = line.find("Num Lock:") {
+            let rest = line[pos + "Num Lock:".len()..].trim_start();
+            let state_tok = rest.split_whitespace().next()?;
+            return match state_tok.to_ascii_lowercase().as_str() {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+mod linux_dev {
+    use std::process::Command;
+
+    use crate::error::{MechrevoError, Result};
+
+    use super::parse_xset_num_lock;
+
+    pub fn get_num_lock_state() -> Option<bool> {
+        let out = Command::new("xset").arg("q").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_xset_num_lock(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    pub fn set_num_lock_state(enable: bool) -> Result<()> {
+        let arg = if enable { "on" } else { "off" };
+        let out = Command::new("numlockx").arg(arg).output().map_err(|e| {
+            MechrevoError::HardwareInterface(format!(
+                "Failed to execute numlockx (install package 'numlockx' to toggle NumLock on Linux X11): {e}"
+            ))
+        })?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(MechrevoError::HardwareInterface(format!(
+                "numlockx {arg} failed: {}",
+                err.trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 pub use win_dev::{LiveWinDeviceOps, get_num_lock_state, set_num_lock_state};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub use linux_dev::{get_num_lock_state, set_num_lock_state};
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn get_num_lock_state() -> Option<bool> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn set_num_lock_state(_enable: bool) -> Result<()> {
     Err(MechrevoError::HardwareInterface(
-        "NumLock toggling via Win32 SendInput is only supported on Windows".to_string(),
+        "NumLock toggling is not supported on this platform".to_string(),
     ))
 }
 
@@ -549,5 +602,16 @@ mod tests {
 
         raw = vec![0, 0];
         assert!(parse_multi_sz_utf16(&raw).is_empty());
+    }
+
+    #[test]
+    fn test_parse_xset_num_lock() {
+        let on_line = "    00: Caps Lock:   off    01: Num Lock:    on     02: Scroll Lock: off\n";
+        assert_eq!(parse_xset_num_lock(on_line), Some(true));
+
+        let off_line = "    00: Caps Lock:   off    01: Num Lock:    off    02: Scroll Lock: off\n";
+        assert_eq!(parse_xset_num_lock(off_line), Some(false));
+
+        assert_eq!(parse_xset_num_lock("unrelated output"), None);
     }
 }

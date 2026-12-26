@@ -146,8 +146,28 @@ pub const fn resolve_theme(pref: ThemePreference, system_is_dark: bool) -> Resol
     }
 }
 
-/// Queries whether the desktop OS currently prefers dark mode (Windows `AppsUseLightTheme`
-/// with `eframe::Theme` fallback for Linux/other platforms).
+/// Parses `gsettings` color-scheme values (`'prefer-dark'`, `'prefer-light'`, `'default'`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_linux_color_scheme(val: &str) -> Option<bool> {
+    match val.trim().trim_matches('\'').trim_matches('"').to_ascii_lowercase().as_str() {
+        "prefer-dark" | "dark" => Some(true),
+        "prefer-light" | "light" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parses a GTK theme name (`'Mint-Y-Dark-Aqua'`) to detect dark mode.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_gtk_theme_is_dark(val: &str) -> Option<bool> {
+    let clean = val.trim().trim_matches('\'').trim_matches('"');
+    if clean.is_empty() {
+        return None;
+    }
+    Some(clean.to_ascii_lowercase().contains("dark"))
+}
+
+/// Queries whether the desktop OS currently prefers dark mode (Windows `AppsUseLightTheme`,
+/// Linux Mint/Cinnamon/GNOME `gsettings`, with `eframe::Theme` fallback).
 pub fn detect_system_is_dark(eframe_system_theme: Option<eframe::Theme>) -> bool {
     #[cfg(windows)]
     {
@@ -189,6 +209,38 @@ pub fn detect_system_is_dark(eframe_system_theme: Option<eframe::Theme>) -> bool
         };
         if status == ERROR_SUCCESS {
             return dword == 0;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+
+        let query = |schema: &str, key: &str| -> Option<String> {
+            let out = Command::new("gsettings")
+                .args(["get", schema, key])
+                .output()
+                .ok()?;
+            if out.status.success() {
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                None
+            }
+        };
+
+        for (schema, key) in [
+            ("org.x.apps.portal", "color-scheme"),
+            ("org.gnome.desktop.interface", "color-scheme"),
+        ] {
+            if let Some(raw) = query(schema, key) {
+                if let Some(is_dark) = parse_linux_color_scheme(&raw) {
+                    return is_dark;
+                }
+            }
+        }
+        if let Some(raw) = query("org.cinnamon.desktop.interface", "gtk-theme") {
+            if let Some(is_dark) = parse_gtk_theme_is_dark(&raw) {
+                return is_dark;
+            }
         }
     }
     eframe_system_theme
@@ -503,5 +555,15 @@ mod tests {
         prefs.save_to(&path).unwrap();
         let loaded = UiThemePrefs::load_from(&path);
         assert_eq!(loaded, prefs);
+    }
+
+    #[test]
+    fn test_linux_theme_parsers() {
+        assert_eq!(parse_linux_color_scheme("'prefer-dark'"), Some(true));
+        assert_eq!(parse_linux_color_scheme("'prefer-light'"), Some(false));
+        assert_eq!(parse_linux_color_scheme("'default'"), None);
+        assert_eq!(parse_gtk_theme_is_dark("'Mint-Y-Dark-Aqua'"), Some(true));
+        assert_eq!(parse_gtk_theme_is_dark("'Mint-Y-Aqua'"), Some(false));
+        assert_eq!(parse_gtk_theme_is_dark("''"), None);
     }
 }

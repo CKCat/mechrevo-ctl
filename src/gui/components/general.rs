@@ -63,7 +63,7 @@ pub fn render_general_tab(
 
     render_switch_grid_card(
         ui,
-        "Windows 设备控制",
+        "设备开关控制",
         &[
             (
                 HardwareSwitch::Wifi,
@@ -240,9 +240,14 @@ fn render_mux_card(
 
             ui.add_space(8.0);
             if let Some(err) = mux_error {
+                let svc_name = if cfg!(windows) {
+                    "MechrevoCtld"
+                } else {
+                    "mechrevo-ctld"
+                };
                 ui.label(
                     RichText::new(format!(
-                        "提示: 当前未能读取双显状态 ({err})，请确保 MechrevoCtld 服务正在运行。"
+                        "提示: 当前未能读取双显状态 ({err})，请确保 {svc_name} 服务正在运行。"
                     ))
                     .color(p.accent_orange)
                     .size(11.0),
@@ -284,7 +289,7 @@ fn render_refresh_card(
             let p = theme::of(ui);
             let Some(info) = display_info else {
                 ui.label(
-                    RichText::new("非 Windows 桌面或暂未获取主屏幕刷新率列表")
+                    RichText::new("暂未获取主屏幕刷新率列表")
                         .color(p.text_muted)
                         .size(11.5),
                 );

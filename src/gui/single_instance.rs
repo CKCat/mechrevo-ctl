@@ -339,21 +339,28 @@ mod platform {
 
 #[cfg(unix)]
 mod platform {
-    use std::fs::{File, OpenOptions};
+    use std::fs::{self, File, OpenOptions};
     use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
 
     use super::AcquireOutcome;
 
     pub struct SingleInstanceGuard {
         _lock_file: File,
+        activate_socket: Option<PathBuf>,
+        stop_flag: Option<Arc<AtomicBool>>,
+        listener_thread: Option<JoinHandle<()>>,
     }
 
-    fn resolve_unix_lock_path(lock_name: &str) -> PathBuf {
-        if lock_name.contains('/') {
-            return PathBuf::from(lock_name);
+    fn resolve_unix_runtime_file(name: &str, ext: &str) -> PathBuf {
+        if name.contains('/') {
+            return PathBuf::from(name);
         }
-        let sanitized: String = lock_name
+        let sanitized: String = name
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -365,20 +372,20 @@ mod platform {
             .collect();
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
             if !runtime_dir.is_empty() {
-                return PathBuf::from(runtime_dir).join(format!("{sanitized}.lock"));
+                return PathBuf::from(runtime_dir).join(format!("{sanitized}.{ext}"));
             }
         }
         // SAFETY: `getuid()` is always thread-safe and infallible on POSIX systems.
         let uid = unsafe { libc::getuid() };
-        std::env::temp_dir().join(format!("{sanitized}-{uid}.lock"))
+        std::env::temp_dir().join(format!("{sanitized}-{uid}.{ext}"))
     }
 
     impl SingleInstanceGuard {
         pub fn acquire(
             lock_name: &str,
-            _activate_event_name: &str,
+            activate_event_name: &str,
         ) -> Result<AcquireOutcome, String> {
-            let lock_path = resolve_unix_lock_path(lock_name);
+            let lock_path = resolve_unix_runtime_file(lock_name, "lock");
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -398,17 +405,96 @@ mod platform {
                 return Err(format!("flock({}) failed: {err}", lock_path.display()));
             }
 
-            Ok(AcquireOutcome::Acquired(Self { _lock_file: file }))
+            let activate_socket = if activate_event_name.is_empty() {
+                None
+            } else {
+                Some(resolve_unix_runtime_file(activate_event_name, "sock"))
+            };
+
+            Ok(AcquireOutcome::Acquired(Self {
+                _lock_file: file,
+                activate_socket,
+                stop_flag: None,
+                listener_thread: None,
+            }))
         }
 
-        pub fn start_activation_listener(&mut self, _on_activate: Box<dyn Fn() + Send + 'static>) {}
+        pub fn start_activation_listener(&mut self, on_activate: Box<dyn Fn() + Send + 'static>) {
+            let Some(ref sock_path) = self.activate_socket else {
+                return;
+            };
+            if self.listener_thread.is_some() {
+                return;
+            }
+            if sock_path.exists() {
+                let _ = fs::remove_file(sock_path);
+            }
+            let listener = match UnixListener::bind(sock_path) {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to bind Unix activation socket {}: {e}",
+                        sock_path.display()
+                    );
+                    return;
+                }
+            };
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_clone = stop_flag.clone();
+            let handle = thread::Builder::new()
+                .name("mechrevo-unix-activate".to_string())
+                .spawn(move || {
+                    for conn in listener.incoming() {
+                        if stop_clone.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if conn.is_ok() {
+                            on_activate();
+                        }
+                    }
+                });
+            match handle {
+                Ok(jh) => {
+                    self.stop_flag = Some(stop_flag);
+                    self.listener_thread = Some(jh);
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(sock_path);
+                }
+            }
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if let Some(ref stop) = self.stop_flag {
+                stop.store(true, Ordering::SeqCst);
+                if let Some(ref sock_path) = self.activate_socket {
+                    // Self-connect wakes the blocking `listener.incoming()` call cleanly.
+                    let _ = UnixStream::connect(sock_path);
+                }
+            }
+            if let Some(jh) = self.listener_thread.take() {
+                let _ = jh.join();
+            }
+            if let Some(ref sock_path) = self.activate_socket {
+                if sock_path.exists() {
+                    let _ = fs::remove_file(sock_path);
+                }
+            }
+        }
     }
 
     pub fn notify_existing_instance(
-        _activate_event_name: &str,
+        activate_event_name: &str,
         _fallback_window_title: Option<&str>,
     ) -> bool {
-        false
+        if activate_event_name.is_empty() {
+            return false;
+        }
+        let sock_path = resolve_unix_runtime_file(activate_event_name, "sock");
+        UnixStream::connect(sock_path).is_ok()
     }
 
     pub fn signal_named_event(_event_name: &str) -> bool {
@@ -544,6 +630,39 @@ mod tests {
             matches!(third, AcquireOutcome::Acquired(_)),
             "acquire after guard drop must succeed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_activation_socket_wakes_listener_callback() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let (lock_name, event_name) = unique_test_names();
+        let outcome = SingleInstanceGuard::acquire(&lock_name, &event_name)
+            .expect("acquire for unix activation listener test should succeed");
+        let mut guard = match outcome {
+            AcquireOutcome::Acquired(g) => g,
+            AcquireOutcome::AlreadyRunning => panic!("expected Acquired"),
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let hits_cb = Arc::clone(&hits);
+        guard.start_activation_listener(Box::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.send(());
+        }));
+
+        assert!(
+            notify_existing_instance(&event_name, None),
+            "notify_existing_instance must connect to the Unix activation socket"
+        );
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("unix activation listener must fire within 2 seconds");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        drop(guard);
     }
 
     #[cfg(windows)]
